@@ -1,3 +1,24 @@
+# Vista gerencial — etapa 2: las solapas "Próximamente" (2026-11-19) — COMMIT LOCAL, FALTA PUSH
+
+Pedido: "sigamos con los próximamentes". Fuente: PDF del prototipo (páginas 2, 3 y Notas para desarrollo §1, §3, §5–7).
+
+- [x] Back `services/gerencial_censo.py` + `GET /intelligence/gerencial/censo`: último censo de cada PDV (no usa los meses; sí área y TM Rep). Una consulta trae el último dato por PDV y SKU propio. Cache compartido, 30 min.
+  - Performance de marcas: cobertura Espert, por familia y cápsulas; tabla por área.
+  - Producto: cobertura, quiebre (sobre PDVs que trabajan la marca) y precio mediano, por marca y por SKU. Incluye Vlank (está en el censo como papelillos).
+  - Cobertura por TM Rep (cartera = PDVs asignados) y Categorización (rúbrica configurable de la app, no la tabla del PDF).
+- [x] Back `services/gerencial_variable.py` + `GET /intelligence/gerencial/variable`: variable del mes en curso, fila por fila con `kpi_engine.compute_kpis` (sin tocar reglas). El motor es lento por usuario: el endpoint calcula de a tandas de 8 s y devuelve `pendientes`; el front vuelve a pedir.
+- [x] Front: solapas Marcas y Producto habilitadas; subsolapas Cobertura, Categorización y Variable mensual (tabla + detalle de un TM Rep con anillo y tarjeta por KPI). Todas las tablas ordenan.
+- [x] Tests: back 11 nuevos (suite 937 ok) · front build + tests ok.
+- [x] Contra prod (solo lectura, `scratchpad/tools/probe_censo2.py`): 4.187 censados y 3.412 con Espert (81,5%), idéntico a Inteligencia y al prototipo. Censo en frío 6,7 s desde local. Variable: ~5 s por rep desde local (29 reps).
+- [x] Chrome sobre SQLite sembrada, escritorio y celular: sin errores de consola ni scroll horizontal de página.
+- [x] Revisión independiente → corregido: censo y variable con cache y lock propios (no frenan al resumen), un rep que falla no frena la variable (se avisa), desempate del último dato igual a Inteligencia, censados solo con productos de catálogo, error con reintento en Cobertura/Categorización, no se muestra el censo del filtro anterior, meta/peso del encabezado solo si es igual para todos. Pendiente menor: filas clickeables sin `role` (viene de `parts.tsx`).
+- [x] Commit local; push lo hace Davor.
+
+Decisiones tomadas sin consultar (revisar con Davor):
+- Categorización usa la rúbrica de la app (la del Tablero TMR), no la tabla del PDF (8/7/5/2 productos). Con la del PDF el KPI 1 del variable cambiaría, y esa regla no se toca sin pedido.
+- Variable mensual solo del mes en curso (como dice el PDF). Meses cerrados no se muestran.
+- Cápsulas = SKUs con `IsCapsule` (hoy 8 SKUs; da 68,1%, no el 22% "de ejemplo" del prototipo).
+
 # Vista gerencial — tiempo de carga + orden por columna (2026-11-19) — COMMIT LOCAL, FALTA PUSH
 
 Medido en prod (App Insights, 19/11 12:29 UTC): primera carga `universo` 46,6 s + `equipo` 52,2 s; segunda 0,2 s + 2,2 s. Causa: la base S0 quedó al 100% de CPU un minuto. La consulta de cobertura corrió 3 veces en paralelo (una por solapa y por worker; el cache era por worker) y a la vez corría el censo de Inteligencia, porque a la vista se entraba pasando por esa página. Cada consulta usa ~0,5 s de CPU; sola tarda segundos, compitiendo tarda decenas.

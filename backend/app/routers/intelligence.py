@@ -18,6 +18,8 @@ campo, no de clicks. El censo se cachea aparte de los responses para que los
 tres endpoints del primer render paguen UNA sola vez el escaneo. La key incluye
 al solicitante (o "all" para admins, que comparten scope completo).
 """
+import logging
+import time
 from datetime import date
 from typing import Optional
 
@@ -31,9 +33,13 @@ from ..hierarchy import visible_pdv_ids, visible_user_ids
 from ..models import User as UserModel
 from ..services import behavior as B
 from ..services import gerencial as G
+from ..services import gerencial_censo as GC
+from ..services import gerencial_variable as GV
 from ..services import intelligence as I
 from ..utils.shared_cache import SharedTTLCache
 from ..utils.ttl_cache import TTLCache
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/intelligence",
@@ -262,6 +268,86 @@ def get_gerencial_resumen(
         "universo": G.build_universo(db, parsed, zone_id, user_id, shared),
         "equipo": G.build_equipo(db, parsed, zone_id, user_id, shared),
     }
+
+
+# Censo y variable tienen su propio cache y, sobre todo, su propio lock: son
+# cálculos largos y no deben frenar al resumen (ni entre sí).
+_GERENCIAL_CENSO_CACHE = SharedTTLCache(
+    "gerencial-censo", ttl_seconds=1800.0,
+    namespace=f"{settings.resolved_database_url}|{G.cache_version()}|{GC.cache_version()}",
+)
+_GERENCIAL_VARIABLE_CACHE = SharedTTLCache(
+    "gerencial-variable", ttl_seconds=1800.0, namespace=settings.resolved_database_url,
+)
+
+
+@router.get("/gerencial/censo")
+def get_gerencial_censo(
+    zone_id: Optional[int] = Query(default=None),
+    user_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    """Marcas, Producto, Cobertura y Categorización: último censo de cada PDV.
+    No depende de los meses del filtro (ver `services/gerencial_censo.py`)."""
+    today = G.E._business_today()
+    base = _gerencial_base(db, today)
+    key = ("censo", today)
+    snap = _GERENCIAL_CENSO_CACHE.get(key)
+    if snap is None:
+        with _GERENCIAL_CENSO_CACHE.lock():
+            snap = _GERENCIAL_CENSO_CACHE.get(key)
+            if snap is None:
+                snap = GC.load_census(db, base)
+                _GERENCIAL_CENSO_CACHE.set(key, snap)
+    return GC.build_censo(base, snap, zone_id, user_id)
+
+
+# Tope de cálculo por pedido de la variable: el motor es por usuario y lento
+# (ver `services/gerencial_variable.py`). Lo que no entra queda en `pendientes`.
+_VARIABLE_BUDGET_SECONDS = 8.0
+
+
+@router.get("/gerencial/variable")
+def get_gerencial_variable(
+    zone_id: Optional[int] = Query(default=None),
+    user_id: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    """Variable mensual del mes en curso por TM Rep. Calcula de a tandas: si
+    `pendientes > 0`, volver a pedir."""
+    today = G.E._business_today()
+    base = _gerencial_base(db, today)
+    year, month = GV.current_month()
+    ids = GV.rep_ids_in_scope(base, zone_id, user_id)
+
+    def key(uid: int) -> tuple:
+        return ("variable", uid, year, month, today)
+
+    cache = _GERENCIAL_VARIABLE_CACHE
+    rows = {uid: cache.get(key(uid)) for uid in ids}
+    if any(r is None for r in rows.values()):
+        with cache.lock():
+            deadline = time.monotonic() + _VARIABLE_BUDGET_SECONDS
+            computed = 0
+            for uid in ids:
+                if rows[uid] is not None:
+                    continue
+                rows[uid] = cache.get(key(uid))  # otro worker pudo calcularla
+                if rows[uid] is None:
+                    # Siempre al menos una por pedido: si no, el front no avanza nunca.
+                    if computed and time.monotonic() >= deadline:
+                        break
+                    try:
+                        rows[uid] = GV.compute_row(db, uid, year, month)
+                    except Exception:
+                        # Un rep que falla no frena al resto: queda marcado y se avisa.
+                        logger.exception("gerencial/variable: falló el cálculo del usuario %s", uid)
+                        db.rollback()
+                        rows[uid] = {"error": True, "kpis": []}
+                    cache.set(key(uid), rows[uid])
+                    computed += 1
+    done = {uid: r for uid, r in rows.items() if r is not None}
+    return GV.build_variable(base, year, month, done, len(ids) - len(done))
 
 
 @router.get("/gerencial/universo")

@@ -117,4 +117,6 @@ def _clear_response_caches():
     _kpi._TMR_CACHE.clear()
     _intelligence._INTEL_CACHE.clear()
     _intelligence._GERENCIAL_CACHE.clear()
+    _intelligence._GERENCIAL_CENSO_CACHE.clear()
+    _intelligence._GERENCIAL_VARIABLE_CACHE.clear()
     yield

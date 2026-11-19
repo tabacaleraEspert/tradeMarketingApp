@@ -5,18 +5,28 @@ import { Card, CardContent } from "../../../components/ui/card";
 import { Skeleton } from "../../../components/ui/skeleton";
 import {
   intelligenceApi,
+  type GerencialCenso,
   type GerencialEquipo,
   type GerencialFilters,
-  type GerencialRepRow,
   type GerencialUniverso,
 } from "@/lib/api";
 import { FilterBar } from "./FilterBar";
 import { UniversoTab } from "./UniversoTab";
-import { EquipoTab, EQUIPO_SUBTABS, type EquipoSubtab } from "./EquipoTab";
-import { nf } from "./format";
+import { EquipoTab, EQUIPO_SUBTABS, type EquipoSubtab, type RepRef } from "./EquipoTab";
+import { MarcasTab } from "./MarcasTab";
+import { ProductoTab } from "./ProductoTab";
+import { nf, pct } from "./format";
 import { SectionTitle } from "./parts";
 
-const TABS = ["universo", "equipo"] as const;
+const TABS = ["universo", "marcas", "equipo", "producto"] as const;
+const TAB_TITLE: Record<(typeof TABS)[number], string> = {
+  universo: "Universo",
+  marcas: "Performance de marcas",
+  equipo: "Performance de equipo",
+  producto: "Producto",
+};
+// Solapas que salen del último censo de cada PDV: no usan el período.
+const CENSO_TABS: readonly string[] = ["marcas", "producto"];
 type GerencialTab = (typeof TABS)[number];
 
 function oneOf<T extends string>(list: readonly T[], v: string | null, fallback: T): T {
@@ -132,6 +142,32 @@ export function GerencialPage() {
     return () => clearTimeout(timer);
   }, [monthsKey, zoneId, repId, reloadKey]);
 
+  // Último censo (Marcas, Producto, Cobertura, Categorización): no depende de
+  // los meses, así que solo se vuelve a pedir si cambia el área o el TM Rep.
+  const [censo, setCenso] = useState<GerencialCenso | null>(null);
+  const [censoError, setCensoError] = useState(false);
+  const [censoLoading, setCensoLoading] = useState(true);
+  const censoSeq = useRef(0);
+  useEffect(() => {
+    if (!monthsKey) return; // recién cuando los filtros validaron zona y rep de la URL
+    const seq = ++censoSeq.current;
+    setCensoLoading(true);
+    setCensoError(false);
+    setCenso(null); // no mostrar el censo del filtro anterior bajo el filtro nuevo
+    intelligenceApi
+      .gerencialCenso({ zone_id: zoneId ?? undefined, user_id: repId ?? undefined })
+      .then((c) => {
+        if (seq === censoSeq.current) setCenso(c);
+      })
+      .catch(() => {
+        if (seq === censoSeq.current) setCensoError(true);
+      })
+      .finally(() => {
+        if (seq === censoSeq.current) setCensoLoading(false);
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [monthsKey === "", zoneId, repId, reloadKey]);
+
   const handleZoneChange = (id: number | null) => {
     setZoneId(id);
     // Un TM Rep de otra área no puede quedar seleccionado.
@@ -149,7 +185,7 @@ export function GerencialPage() {
     }
   };
 
-  const handleSelectRepRow = (rep: GerencialRepRow) => {
+  const handleSelectRepRow = (rep: RepRef) => {
     setRepId(rep.id);
     setZoneId(rep.zoneId);
   };
@@ -163,16 +199,21 @@ export function GerencialPage() {
   const context = useMemo(() => {
     const zona = zoneId == null ? null : filters?.zonas.find((z) => z.id === zoneId)?.name;
     const rep = repId == null ? null : filters?.reps.find((r) => r.id === repId)?.name;
-    const periodo = (tab === "universo" ? universo?.periodoLabel : equipo?.periodoLabel) ?? "";
+    const periodo = CENSO_TABS.includes(tab)
+      ? "último censo de cada PDV"
+      : (tab === "universo" ? universo?.periodoLabel : equipo?.periodoLabel) ?? "";
     return ["Argentina", zona, rep ?? "todos los TM Reps", periodo].filter(Boolean).join(" · ");
   }, [filters, zoneId, repId, tab, universo, equipo]);
 
-  const tabCards: Array<{ key: GerencialTab | null; title: string; value: string; label: string }> = [
-    { key: "universo", title: "Universo", value: universo ? nf(universo.embudo.enRutaFoco) : "—", label: "PDVs en ruta foco" },
-    { key: null, title: "Performance de marcas", value: "—", label: "Próximamente" },
-    { key: "equipo", title: "Performance de equipo", value: equipo ? nf(equipo.cards.realizadas) : "—", label: "visitas realizadas" },
-    { key: null, title: "Producto", value: "—", label: "Próximamente" },
+  const espert = censo?.marcas.cards.find((c) => c.key === "Espert");
+  const milenio = censo?.producto.marcas.find((m) => m.marca === "Milenio");
+  const tabCards: Array<{ key: GerencialTab; value: string; label: string }> = [
+    { key: "universo", value: universo ? nf(universo.embudo.enRutaFoco) : "—", label: "PDVs en ruta foco" },
+    { key: "marcas", value: espert ? pct(espert.pct) : "—", label: "cobertura Espert" },
+    { key: "equipo", value: equipo ? nf(equipo.cards.realizadas) : "—", label: "visitas realizadas" },
+    { key: "producto", value: milenio ? pct(milenio.todos.coberturaPct) : "—", label: "presencia Milenio" },
   ];
+  const isCensoTab = CENSO_TABS.includes(tab);
 
   const hasData = universo != null && equipo != null;
 
@@ -217,26 +258,22 @@ export function GerencialPage() {
       {!filtersError && (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3" role="tablist" aria-label="Solapas de la vista gerencial">
           {tabCards.map((c) => {
-            const active = c.key != null && c.key === tab;
-            const disabled = c.key == null;
+            const active = c.key === tab;
             return (
               <button
-                key={c.title}
+                key={c.key}
                 type="button"
                 role="tab"
                 aria-selected={active}
-                disabled={disabled}
-                onClick={() => c.key && setTab(c.key)}
+                onClick={() => setTab(c.key)}
                 className={`min-w-0 rounded-xl border p-4 text-left transition-colors ${
                   active
                     ? "border-transparent bg-[#4A392B] text-white dark:bg-[#5A4532]"
-                    : disabled
-                      ? "border-border bg-card text-card-foreground opacity-60 cursor-not-allowed"
-                      : "border-border bg-card text-card-foreground hover:border-espert-gold/60"
+                    : "border-border bg-card text-card-foreground hover:border-espert-gold/60"
                 }`}
               >
                 <p className={`text-[10px] font-semibold uppercase tracking-wider ${active ? "text-white/75" : "text-muted-foreground"}`}>
-                  {c.title}
+                  {TAB_TITLE[c.key]}
                 </p>
                 <p className="mt-1 text-2xl font-bold tabular-nums">{c.value}</p>
                 <p className={`mt-1 text-xs ${active ? "text-white/75" : "text-muted-foreground"}`}>{c.label}</p>
@@ -246,11 +283,14 @@ export function GerencialPage() {
         </div>
       )}
 
-      {error && (
+      {!isCensoTab && error && (
         <ErrorCard text="No se pudo cargar la vista gerencial." onRetry={() => setReloadKey((k) => k + 1)} />
       )}
+      {isCensoTab && censoError && (
+        <ErrorCard text="No se pudo cargar el último censo." onRetry={() => setReloadKey((k) => k + 1)} />
+      )}
 
-      {!error && !filtersError && !hasData && (
+      {!filtersError && ((!isCensoTab && !error && !hasData) || (isCensoTab && !censoError && !censo)) && (
         <div className="space-y-4" aria-busy="true" aria-label="Cargando">
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             {[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-24 rounded-xl" />)}
@@ -259,14 +299,32 @@ export function GerencialPage() {
         </div>
       )}
 
-      {!error && hasData && (
+      {!isCensoTab && !error && hasData && (
         <section className={`space-y-4 transition-opacity ${loading ? "opacity-50 pointer-events-none" : ""}`} aria-busy={loading}>
-          <SectionTitle title={tab === "universo" ? "Universo" : "Performance de equipo"} context={context} />
+          <SectionTitle title={TAB_TITLE[tab]} context={context} />
           {tab === "universo" ? (
             <UniversoTab data={universo} context={context} onSelectZone={handleZoneChange} />
           ) : (
-            <EquipoTab data={equipo} context={context} subtab={subtab} onSubtabChange={setSubtab} onSelectRep={handleSelectRepRow} />
+            <EquipoTab
+              data={equipo}
+              censo={censo}
+              censoError={censoError}
+              onRetryCenso={() => setReloadKey((k) => k + 1)}
+              zoneId={zoneId}
+              repId={repId}
+              context={context}
+              subtab={subtab}
+              onSubtabChange={setSubtab}
+              onSelectRep={handleSelectRepRow}
+            />
           )}
+        </section>
+      )}
+
+      {isCensoTab && !censoError && censo && (
+        <section className={`space-y-4 transition-opacity ${censoLoading ? "opacity-50 pointer-events-none" : ""}`} aria-busy={censoLoading}>
+          <SectionTitle title={TAB_TITLE[tab]} context={context} />
+          {tab === "marcas" ? <MarcasTab data={censo} onSelectZone={handleZoneChange} /> : <ProductoTab data={censo} />}
         </section>
       )}
     </div>

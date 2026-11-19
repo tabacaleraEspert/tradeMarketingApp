@@ -1,6 +1,10 @@
 import { useState } from "react";
 import { Tabs, TabsList, TabsTrigger } from "../../../components/ui/tabs";
-import type { GerencialEquipo, GerencialRepRow } from "@/lib/api";
+import type { GerencialCenso, GerencialEquipo } from "@/lib/api";
+import { Skeleton } from "../../../components/ui/skeleton";
+import { CategorizacionTable } from "./CategorizacionTable";
+import { CoberturaTable } from "./CoberturaTable";
+import { VariableTab } from "./VariableTab";
 import { ActividadTable } from "./ActividadTable";
 import { EjecucionTable } from "./EjecucionTable";
 import { EquipoDetalleModal, type EquipoDetalle } from "./EquipoDetalleModal";
@@ -8,24 +12,43 @@ import { dec1, nf, pct } from "./format";
 import { HeatLegend } from "./HeatPill";
 import { StatCard } from "./parts";
 
-export const EQUIPO_SUBTABS = ["actividad", "ejecucion"] as const;
+export const EQUIPO_SUBTABS = ["actividad", "ejecucion", "cobertura", "categorizacion", "variable"] as const;
 export type EquipoSubtab = (typeof EQUIPO_SUBTABS)[number];
 
-const PROXIMAMENTE = ["Cobertura", "Categorización", "Variable mensual"];
+const SUBTAB_LABEL: Record<EquipoSubtab, string> = {
+  actividad: "Actividad",
+  ejecucion: "Ejecución en PDV",
+  cobertura: "Cobertura",
+  categorizacion: "Categorización",
+  variable: "Variable mensual",
+};
+
+export type RepRef = { id: number; zoneId: number | null };
 
 export function EquipoTab({
   data,
+  censo,
+  censoError,
+  onRetryCenso,
+  zoneId,
+  repId,
   context,
   subtab,
   onSubtabChange,
   onSelectRep,
 }: {
   data: GerencialEquipo;
+  /** Último censo (Cobertura y Categorización); null mientras carga. */
+  censo: GerencialCenso | null;
+  censoError: boolean;
+  onRetryCenso: () => void;
+  zoneId: number | null;
+  repId: number | null;
   /** Filtro vigente en texto, para el encabezado de los detalles. */
   context: string;
   subtab: EquipoSubtab;
   onSubtabChange: (s: EquipoSubtab) => void;
-  onSelectRep: (rep: GerencialRepRow) => void;
+  onSelectRep: (rep: RepRef) => void;
 }) {
   const c = data.cards;
   const [detalle, setDetalle] = useState<EquipoDetalle | null>(null);
@@ -65,25 +88,30 @@ export function EquipoTab({
       <div className="overflow-x-auto [contain:inline-size]">
         <Tabs value={subtab} onValueChange={(v) => onSubtabChange(v as EquipoSubtab)}>
           <TabsList>
-            <TabsTrigger value="actividad" className="px-3">Actividad</TabsTrigger>
-            <TabsTrigger value="ejecucion" className="px-3">Ejecución en PDV</TabsTrigger>
-            {PROXIMAMENTE.map((t) => (
-              <TabsTrigger key={t} value={t} disabled title="Próximamente" className="px-3">
-                {t}
-                <span className="text-[9px] font-semibold uppercase tracking-wider">· Próximamente</span>
-              </TabsTrigger>
+            {EQUIPO_SUBTABS.map((t) => (
+              <TabsTrigger key={t} value={t} className="px-3">{SUBTAB_LABEL[t]}</TabsTrigger>
             ))}
           </TabsList>
         </Tabs>
       </div>
 
-      <HeatLegend />
+      {subtab !== "variable" && <HeatLegend />}
 
-      {subtab === "actividad" ? (
-        <ActividadTable reps={data.reps} onSelectRep={onSelectRep} />
-      ) : (
-        <EjecucionTable reps={data.reps} onSelectRep={onSelectRep} />
+      {subtab === "actividad" && <ActividadTable reps={data.reps} onSelectRep={onSelectRep} />}
+      {subtab === "ejecucion" && <EjecucionTable reps={data.reps} onSelectRep={onSelectRep} />}
+      {(subtab === "cobertura" || subtab === "categorizacion") && !censo && (
+        censoError ? (
+          <div className="rounded-xl border border-border bg-card p-6 text-center space-y-3">
+            <p className="text-sm text-muted-foreground">No se pudo cargar el último censo.</p>
+            <button onClick={onRetryCenso} className="text-xs font-semibold text-espert-gold hover:underline">Reintentar</button>
+          </div>
+        ) : (
+          <Skeleton className="h-72 w-full rounded-xl" aria-label="Cargando el censo" />
+        )
       )}
+      {subtab === "cobertura" && censo && <CoberturaTable data={censo} onSelectRep={onSelectRep} />}
+      {subtab === "categorizacion" && censo && <CategorizacionTable data={censo} onSelectRep={onSelectRep} />}
+      {subtab === "variable" && <VariableTab zoneId={zoneId} repId={repId} onSelectRep={onSelectRep} />}
     </div>
   );
 }

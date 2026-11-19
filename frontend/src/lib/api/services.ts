@@ -1910,6 +1910,104 @@ export interface GerencialEquipo {
 }
 
 // months viaja como lista separada por comas; zone_id/user_id se omiten si no hay filtro.
+/** Cobertura (%) por familia; las claves son "Espert" y las de `familias`. */
+export type GerencialFamilyPcts = Record<string, number | null>;
+
+export interface GerencialCensoArea {
+  zoneId: number | null;
+  area: string;
+  censados: number;
+  [family: string]: number | string | null;
+}
+
+export interface GerencialCensoRep {
+  id: number;
+  nombre: string;
+  zoneId: number | null;
+  area: string;
+  censados: number;
+  [family: string]: number | string | null;
+}
+
+export interface GerencialProductoCell {
+  pdvs: number;
+  coberturaPct: number | null;
+  quiebrePdvs: number;
+  quiebrePct: number | null;
+  precio: number | null;
+  precios: number;
+}
+
+export interface GerencialProductoMarca {
+  marca: string;
+  todos: GerencialProductoCell;
+  skus: Array<GerencialProductoCell & { id: number; nombre: string }>;
+}
+
+export type GerencialCategoria = "no_cuenta" | "regular" | "bueno" | "muy_bueno" | "excelente";
+
+export interface GerencialCategorias {
+  censados: number;
+  conteo: Record<GerencialCategoria, number>;
+  pct: Record<GerencialCategoria, number | null>;
+  buenoOMas: number;
+  buenoOMasPct: number | null;
+}
+
+export interface GerencialCategoriasRep extends GerencialCategorias {
+  id: number;
+  nombre: string;
+  zoneId: number | null;
+  area: string;
+}
+
+/** Lo que sale del último censo de cada PDV (no depende del período). */
+export interface GerencialCenso {
+  censados: number;
+  familias: string[];
+  marcas: {
+    cards: Array<{ key: string; pdvs: number; pct: number | null }>;
+    areas: GerencialCensoArea[];
+  };
+  producto: { marcas: GerencialProductoMarca[] };
+  coberturaReps: GerencialCensoRep[];
+  categorizacion: { reps: GerencialCategoriasRep[]; total: GerencialCategorias };
+}
+
+export interface GerencialVariableKpi {
+  key: string;
+  name: string;
+  actual: number;
+  target: number;
+  weight: number;
+  achieved: boolean;
+  numerator: number;
+  denominator: number;
+}
+
+export interface GerencialVariableRep {
+  id: number;
+  nombre: string;
+  zoneId: number | null;
+  area: string;
+  variable: number;
+  partial: boolean;
+  configWarning: string | null;
+  kpis: GerencialVariableKpi[];
+}
+
+export interface GerencialVariable {
+  year: number;
+  month: number;
+  day: number | null;
+  daysInMonth: number | null;
+  /** TM Reps que el servidor todavía no calculó: volver a pedir. */
+  pendientes: number;
+  /** Nombres de los TM Reps cuyo cálculo falló. */
+  errores: string[];
+  reps: GerencialVariableRep[];
+}
+
 const gerencialParams = (q: GerencialQuery): Record<string, string | number | undefined> => ({
   months: q.months.join(","),
   zone_id: q.zone_id,
@@ -1953,6 +2051,10 @@ export const intelligenceApi = {
   gerencialEquipo: (q: GerencialQuery) =>
     api.get<GerencialEquipo>("/intelligence/gerencial/equipo", gerencialParams(q)),
   /** Universo + equipo en un solo pedido: es lo que usa la pantalla. */
+  gerencialCenso: (q: Pick<GerencialQuery, "zone_id" | "user_id">) =>
+    api.get<GerencialCenso>("/intelligence/gerencial/censo", { zone_id: q.zone_id, user_id: q.user_id }),
+  gerencialVariable: (q: Pick<GerencialQuery, "zone_id" | "user_id">) =>
+    api.get<GerencialVariable>("/intelligence/gerencial/variable", { zone_id: q.zone_id, user_id: q.user_id }),
   gerencialResumen: (q: GerencialQuery) =>
     api.get<{ universo: GerencialUniverso; equipo: GerencialEquipo }>(
       "/intelligence/gerencial/resumen",
