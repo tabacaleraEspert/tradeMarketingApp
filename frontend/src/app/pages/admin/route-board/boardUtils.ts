@@ -48,11 +48,15 @@ export function weekColumns(monday: string, days: Pick<BoardDay, "workDate">[]):
 
 export const cellKey = (userId: number, date: string) => `${userId}|${date}`;
 
+/** Fila donde se dibuja un día: la del trade que lo tiene, o la del dueño de la ruta si
+ *  está prestado a alguien que el que mira no ve (`lentOut`). */
+export const boardRowUser = (d: Pick<BoardDay, "userId" | "rowUserId">) => d.rowUserId ?? d.userId;
+
 /** Días agrupados por celda (trade + fecha), ordenados por nombre de ruta. */
 export function groupByCell(days: BoardDay[]): Map<string, BoardDay[]> {
   const map = new Map<string, BoardDay[]>();
   for (const d of days) {
-    const k = cellKey(d.userId, d.workDate);
+    const k = cellKey(boardRowUser(d), d.workDate);
     const list = map.get(k);
     if (list) list.push(d);
     else map.set(k, [d]);
@@ -62,9 +66,11 @@ export function groupByCell(days: BoardDay[]): Map<string, BoardDay[]> {
 }
 
 /** Texto del aviso de celda con 2+ rutas (permitido, solo se avisa). */
-export function overlapText(cellDays: Pick<BoardDay, "routeName">[]): string | null {
-  if (cellDays.length < 2) return null;
-  return `${cellDays.length} rutas el mismo día: ${cellDays.map((d) => d.routeName).join(" · ")}`;
+export function overlapText(cellDays: Pick<BoardDay, "routeName" | "lentOut">[]): string | null {
+  // Un día prestado a otro equipo se muestra en la fila del dueño, pero no lo trabaja él.
+  const own = cellDays.filter((d) => !d.lentOut);
+  if (own.length < 2) return null;
+  return `${own.length} rutas el mismo día: ${own.map((d) => d.routeName).join(" · ")}`;
 }
 
 export interface RepGroup {
@@ -106,6 +112,10 @@ export interface MovePlan {
   /** Se puede ofrecer "Solo este día". */
   dayOnly: boolean;
   dayOnlyReason: string | null;
+  /** "Solo este día" deja el día a nombre de un trade que no es el dueño de la ruta (día prestado). */
+  lends: boolean;
+  /** "Solo este día" devuelve al dueño de la ruta un día que estaba prestado. */
+  returns: boolean;
   /** Se puede ofrecer "Toda la ruta de acá en adelante". */
   wholeRoute: boolean;
   /** Por qué no se ofrece (para mostrarlo en el diálogo). */
@@ -129,27 +139,28 @@ function parseConfig(raw: string | null | undefined): FreqConfig {
 /**
  * Qué opciones tiene un movimiento de un día a (fecha, trade) destino.
  *
- * - Un día es siempre del trade dueño de la ruta: "prestar" un solo día a otro trade
- *   todavía no está disponible (el servidor lo rechaza). Soltar en otra fila solo ofrece
- *   "Toda la ruta" (reasignarla), salvo que el destino sea justamente el dueño de la ruta.
+ * - "Solo este día" siempre está disponible. Si el destino no es el dueño de la ruta, el día
+ *   queda PRESTADO: lo trabaja (y le cuenta a) ese trade, la ruta sigue siendo de su dueño.
+ * - "Toda la ruta" con cambio de trade la reasigna, salvo que el destino ya sea su dueño.
  * - "Toda la ruta" por cambio de día de la semana solo aplica a frecuencia semanal,
  *   quincenal o días específicos, dentro de la misma semana, cuando el día arrastrado
  *   es el de la frecuencia (espejo de POST /routes/days/{id}/shift-weekday).
  */
 export function planMove(
-  day: Pick<BoardDay, "workDate" | "userId">,
+  day: Pick<BoardDay, "workDate" | "userId"> & Partial<Pick<BoardDay, "ownerUserId">>,
   route: Pick<BoardRoute, "frequencyType" | "frequencyConfig" | "assignedUserId"> | undefined,
   targetDate: string,
   targetUserId: number,
 ): MovePlan {
   const dateChanged = targetDate !== day.workDate;
   const repChanged = targetUserId !== day.userId;
-  const targetOwnsRoute = route?.assignedUserId === targetUserId;
+  // El dueño sale del día (lo informa el tablero aunque la ruta no venga en `routes`).
+  const ownerId = day.ownerUserId !== undefined ? day.ownerUserId : route?.assignedUserId ?? null;
+  const targetOwnsRoute = ownerId != null && ownerId === targetUserId;
 
-  const dayOnlyReason =
-    repChanged && !targetOwnsRoute
-      ? "Prestar un solo día a otro trade todavía no está disponible: para cambiar de trade se reasigna toda la ruta."
-      : null;
+  const hasOwner = ownerId != null;
+  const lends = hasOwner && !targetOwnsRoute;
+  const returns = repChanged && targetOwnsRoute;
 
   let reason: string | null = null;
   if (repChanged && targetOwnsRoute) {
@@ -174,8 +185,10 @@ export function planMove(
   return {
     dateChanged,
     repChanged,
-    dayOnly: changed && dayOnlyReason === null,
-    dayOnlyReason,
+    dayOnly: changed,
+    dayOnlyReason: null,
+    lends: changed && lends,
+    returns,
     wholeRoute: changed && reason === null,
     wholeRouteReason: reason,
   };

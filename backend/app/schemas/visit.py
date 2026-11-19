@@ -45,6 +45,10 @@ class Visit(VisitBase):
     OpenedAt: datetime
     ClosedAt: datetime | None = None
     SubmittedAt: datetime | None = None
+    # Solo en la respuesta de POST /visits: el RouteDayId que mandó el celular es de un día
+    # que ahora está a nombre de OTRO trade (el tablero lo prestó / reasignó). La visita se
+    # guardó igual, sin atarla a ese día; la app tiene que refrescar la ruta del día.
+    RouteDayReassigned: bool = False
 
     class Config:
         from_attributes = True

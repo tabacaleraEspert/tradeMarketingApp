@@ -162,6 +162,12 @@ export function DayPanel({
               )}
             </Dialog.Title>
             {detail && <p className="text-sm text-muted-foreground truncate">{detail.userName ?? "Sin trade"}</p>}
+            {detail?.ownerName && (
+              <p className="mt-1 text-xs text-violet-800 dark:text-violet-300" data-testid="panel-lent">
+                {detail.lent ? "Día prestado" : "Día a nombre de otro trade"}: la ruta es de {detail.ownerName}
+                {detail.lent ? `; este día cuenta (los 5 KPIs) para ${detail.userName ?? "quien lo trabaja"}.` : "."}
+              </p>
+            )}
           </div>
           <Dialog.Close aria-label="Cerrar panel" className="rounded-lg p-2 hover:bg-muted transition-colors">
             <X size={18} />
@@ -304,7 +310,7 @@ export function DayPanel({
                   <ArrowRightLeft /> Mover...
                 </Button>
                 <p className="mt-2 text-[11px] text-muted-foreground">
-                  Cambiar el trade reasigna toda la ruta: prestar un solo día a otro trade todavía no está disponible.
+                  Al elegir otro trade vas a poder prestarle solo este día o reasignarle toda la ruta.
                 </p>
               </section>
             )}

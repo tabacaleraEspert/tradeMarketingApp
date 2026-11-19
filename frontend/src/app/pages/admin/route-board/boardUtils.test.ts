@@ -15,6 +15,9 @@ import {
 } from "./boardUtils";
 
 const day = (over: Partial<BoardDay>): BoardDay => ({
+  ownerUserId: 10,
+  ownerName: "Dueño",
+  lent: false,
   routeDayId: 1,
   routeId: 1,
   routeName: "Ruta",
@@ -77,6 +80,17 @@ describe("celdas y solapamientos", () => {
     expect(overlapText(cell)).toBe("2 rutas el mismo día: Alfa · Zeta");
     expect(overlapText(cells.get(cellKey(11, "2026-11-23"))!)).toBeNull();
   });
+
+  it("día prestado a otro equipo: va en la fila del dueño y no cuenta como superposición", () => {
+    const cells = groupByCell([
+      day({ routeDayId: 1, routeName: "Propia" }),
+      day({ routeDayId: 2, routeName: "Prestada", userId: 99, ownerUserId: 10, rowUserId: 10, lent: true, lentOut: true, locked: true }),
+    ]);
+    expect(cells.get(cellKey(99, "2026-11-23"))).toBeUndefined();
+    const cell = cells.get(cellKey(10, "2026-11-23"))!;
+    expect(cell).toHaveLength(2);
+    expect(overlapText(cell)).toBeNull();
+  });
 });
 
 describe("filterAndGroupReps", () => {
@@ -113,22 +127,32 @@ describe("planMove", () => {
     expect(p).toMatchObject({ dateChanged: true, repChanged: false, dayOnly: true, wholeRoute: true, wholeRouteReason: null });
   });
 
-  it("otro trade: solo toda la ruta (prestar un día no está disponible)", () => {
+  it("otro trade: solo este día (lo presta) o toda la ruta (la reasigna)", () => {
     const monthly = { frequencyType: "monthly", frequencyConfig: null, assignedUserId: 10 };
     const p = planMove(monday, monthly, "2026-11-23", 11);
-    expect(p).toMatchObject({ dateChanged: false, repChanged: true, dayOnly: false, wholeRoute: true });
-    expect(p.dayOnlyReason).toMatch(/todavía no está disponible/);
-    // Otro trade + otro día de la misma semana, ruta semanal: toda la ruta (una sola operación).
-    expect(planMove(monday, weekly, "2026-11-26", 11)).toMatchObject({ dayOnly: false, wholeRoute: true });
-    // Otro trade + otro día, sin día fijo: no hay nada para ofrecer.
-    expect(planMove(monday, monthly, "2026-11-24", 11)).toMatchObject({ dayOnly: false, wholeRoute: false });
-    expect(planMove(monday, undefined, "2026-11-23", 11)).toMatchObject({ dayOnly: false });
+    expect(p).toMatchObject({ dateChanged: false, repChanged: true, dayOnly: true, lends: true, returns: false, wholeRoute: true });
+    // Otro trade + otro día de la misma semana, ruta semanal: las dos opciones.
+    expect(planMove(monday, weekly, "2026-11-26", 11)).toMatchObject({ dayOnly: true, lends: true, wholeRoute: true });
+    // Otro trade + otro día, sin día fijo: solo se puede prestar el día.
+    expect(planMove(monday, monthly, "2026-11-24", 11)).toMatchObject({ dayOnly: true, lends: true, wholeRoute: false });
+    // Mismo trade, otra fecha: no es un préstamo.
+    expect(planMove(monday, weekly, "2026-11-26", 10)).toMatchObject({ dayOnly: true, lends: false, returns: false });
+    // Un día ya prestado que se mueve de fecha sigue prestado.
+    expect(planMove(day({ workDate: "2026-11-23", userId: 11 }), weekly, "2026-11-24", 11)).toMatchObject({ lends: true });
+  });
+
+  it("el dueño sale del día (ownerUserId), aunque la ruta no venga o esté desactualizada", () => {
+    const lentDay = day({ workDate: "2026-11-23", userId: 11, ownerUserId: 10 });
+    expect(planMove(lentDay, undefined, "2026-11-23", 10)).toMatchObject({ returns: true, lends: false });
+    expect(planMove(lentDay, { ...weekly, assignedUserId: 11 }, "2026-11-23", 12)).toMatchObject({ lends: true, returns: false });
+    // Ruta sin dueño: no hay a quién prestarle.
+    expect(planMove(day({ ownerUserId: null }), weekly, "2026-11-23", 11)).toMatchObject({ lends: false, returns: false });
   });
 
   it("devolver un día al dueño de la ruta: solo este día", () => {
     const lent = day({ workDate: "2026-11-23", userId: 11 }); // la ruta es de 10
     const p = planMove(lent, weekly, "2026-11-23", 10);
-    expect(p).toMatchObject({ repChanged: true, dayOnly: true, wholeRoute: false });
+    expect(p).toMatchObject({ repChanged: true, dayOnly: true, lends: false, returns: true, wholeRoute: false });
     expect(p.wholeRouteReason).toMatch(/ya es de ese trade/);
   });
 

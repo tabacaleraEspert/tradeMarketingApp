@@ -116,7 +116,18 @@ def _to_ar(dt: datetime) -> datetime:
     return dt.astimezone(BUSINESS_TZ)
 
 
-def _resolve_target_user_ids(db: Session, current_user: UserModel, user_id: int | None) -> list[int]:
+def _lent_holders(db: Session, year: int, month: int) -> set[int]:
+    """Trades con días PRESTADOS a su nombre en el mes (rutas foco de otro dueño): tienen
+    KPIs aunque no tengan ninguna ruta foco propia."""
+    from ..services.kpi_engine import _month_range
+    from ..services.route_lending import lent_days_in_month
+
+    return {row[3] for row in lent_days_in_month(db, *_month_range(year, month))}
+
+
+def _resolve_target_user_ids(
+    db: Session, current_user: UserModel, user_id: int | None, year: int | None = None, month: int | None = None,
+) -> list[int]:
     """Usuarios a computar: con `user_id`, valida pertenencia a visibles (403 si no).
     Sin `user_id`: usuarios con al menos una ruta foco activa asignada, dentro del
     set visible (si el rol ve todo -> admin, `None` -> todos los que tengan ruta; si
@@ -135,8 +146,13 @@ def _resolve_target_user_ids(db: Session, current_user: UserModel, user_id: int 
         .distinct()
         .all()
     )
+    users_with_route = {r[0] for r in rows}
+    if year is not None and month is not None:
+        extra = _lent_holders(db, year, month) - users_with_route
+        if visible is None:
+            return [r[0] for r in rows] + sorted(extra)
+        users_with_route |= extra
     if visible is not None:
-        users_with_route = {r[0] for r in rows}
         return sorted(visible & users_with_route)
     return [r[0] for r in rows]
 
@@ -250,7 +266,7 @@ def get_kpi_variable(
 ):
     ensure_previous_month_closed(db, background_tasks)
 
-    target_ids = _resolve_target_user_ids(db, current_user, user_id)
+    target_ids = _resolve_target_user_ids(db, current_user, user_id, year, month)
     if not target_ids:
         return []
 
@@ -625,7 +641,7 @@ def get_route_summary(
     sistemáticamente más alto que el que paga). `sellsLoose`/`withExchange` se
     restringen a PDVs activos (`PDV.IsActive`), igual que el universo foco del motor
     (`focus_universe`) que usa KPI 3 (A3b de la misma auditoría)."""
-    target_ids = _resolve_target_user_ids(db, current_user, user_id)
+    target_ids = _resolve_target_user_ids(db, current_user, user_id, year, month)
     if not target_ids:
         return []
 
@@ -637,32 +653,52 @@ def get_route_summary(
         )
         .all()
     )
-    if not routes:
-        return []
-
     start, end = _month_datetime_range(year, month)
     # RouteDay.WorkDate es date puro (sin huso horario): el corte de mes para el
     # plan usa el calendario, no la ventana UTC de _month_datetime_range (ver B2
     # de la auditoría del motor de KPIs).
     work_date_start, work_date_end = _month_range(year, month)
-    route_user_ids = {route.AssignedUserId for route in routes}
+    # Días prestados del mes (misma fuente que el motor que paga): salen de la fila del dueño
+    # y arman una fila propia "prestada" para el trade que los tiene.
+    from ..services.route_lending import lent_days_in_month
+    lent_rows = lent_days_in_month(db, work_date_start, work_date_end)
+    lent_day_ids = {row[0] for row in lent_rows}
+    lent_in: dict[tuple[int, int], list[int]] = {}
+    for rd_id, _wd, r_id, day_user, _owner in lent_rows:
+        if day_user in target_ids:
+            lent_in.setdefault((r_id, day_user), []).append(rd_id)
+    entries: list[tuple] = [(route, route.AssignedUserId, None) for route in routes]
+    if lent_in:
+        lent_routes = {r.RouteId: r for r in db.query(RouteModel).filter(RouteModel.RouteId.in_({k[0] for k in lent_in})).all()}
+        entries += [(lent_routes[r_id], uid, day_ids) for (r_id, uid), day_ids in sorted(lent_in.items()) if r_id in lent_routes]
+    if not entries:
+        return []
+    route_user_ids = {uid for _r, uid, _d in entries} | {route.AssignedUserId for route, _u, _d in entries}
     route_users = {u.UserId: u for u in db.query(UserModel).filter(UserModel.UserId.in_(route_user_ids)).all()}
     communication_cache: dict[int, dict] = {}
     effective_cache: dict[int, set] = {}
     result = []
 
-    for route in routes:
-        pdv_ids = {
-            rp.PdvId for rp in db.query(RoutePdvModel).filter(RoutePdvModel.RouteId == route.RouteId).all()
-        }
-
-        route_day_ids = [
-            rd.RouteDayId for rd in
-            db.query(RouteDayModel).filter(
-                RouteDayModel.RouteId == route.RouteId,
-                RouteDayModel.WorkDate >= work_date_start, RouteDayModel.WorkDate < work_date_end,
-            )
-        ]
+    for route, row_user, lent_days in entries:
+        if lent_days is None:
+            pdv_ids = {
+                rp.PdvId for rp in db.query(RoutePdvModel).filter(RoutePdvModel.RouteId == route.RouteId).all()
+            }
+            route_day_ids = [
+                rd.RouteDayId for rd in
+                db.query(RouteDayModel).filter(
+                    RouteDayModel.RouteId == route.RouteId,
+                    RouteDayModel.WorkDate >= work_date_start, RouteDayModel.WorkDate < work_date_end,
+                )
+                if rd.RouteDayId not in lent_day_ids  # prestados: cuentan en la fila de quien los tiene
+            ]
+        else:
+            # Fila "prestada": solo los días (y los PDVs planificados en ellos) que le prestaron.
+            route_day_ids = list(lent_days)
+            pdv_ids = {
+                rdp.PdvId for rdp in
+                db.query(RouteDayPdvModel).filter(RouteDayPdvModel.RouteDayId.in_(route_day_ids)).all()
+            }
 
         planned_pdv_ids: set = set()
         if route_day_ids:
@@ -679,7 +715,7 @@ def get_route_summary(
                 db.query(VisitModel)
                 .filter(
                     VisitModel.Status == "CLOSED",
-                    VisitModel.UserId == route.AssignedUserId,
+                    VisitModel.UserId == row_user,
                     VisitModel.RouteDayId.in_(route_day_ids),
                 )
                 .all()
@@ -695,10 +731,10 @@ def get_route_summary(
                     .count()
                 )
 
-            effective_ids = effective_cache.get(route.AssignedUserId)
+            effective_ids = effective_cache.get(row_user)
             if effective_ids is None:
-                effective_ids = effective_visit_ids(db, route.AssignedUserId, year, month, require_planned_day=True)
-                effective_cache[route.AssignedUserId] = effective_ids
+                effective_ids = effective_visit_ids(db, row_user, year, month, require_planned_day=True)
+                effective_cache[row_user] = effective_ids
             for v in visits:
                 if v.VisitId in effective_ids:
                     effective_pdv_ids.add(v.PdvId)
@@ -706,10 +742,10 @@ def get_route_summary(
         planned = len(planned_pdv_ids)
         effectiveness = round(100.0 * len(effective_pdv_ids) / planned, 2) if planned else 0.0
 
-        comm_scores = communication_cache.get(route.AssignedUserId)
+        comm_scores = communication_cache.get(row_user)
         if comm_scores is None:
-            comm_scores = pdv_communication_scores(db, route.AssignedUserId, year, month)
-            communication_cache[route.AssignedUserId] = comm_scores
+            comm_scores = pdv_communication_scores(db, row_user, year, month)
+            communication_cache[row_user] = comm_scores
         with_material = sum(1 for pid in pdv_ids if comm_scores.get(pid) in GOOD_OR_BETTER)
 
         loose_pdv_ids: set = set()
@@ -732,7 +768,7 @@ def get_route_summary(
                 db.query(VisitActionModel)
                 .join(VisitModel, VisitModel.VisitId == VisitActionModel.VisitId)
                 .filter(
-                    VisitModel.PdvId == pdv_id, VisitModel.UserId == route.AssignedUserId,
+                    VisitModel.PdvId == pdv_id, VisitModel.UserId == row_user,
                     VisitModel.OpenedAt >= start, VisitModel.OpenedAt < end,
                     VisitActionModel.ActionType == "canje_sueltos", executed_action_condition(),
                 )
@@ -741,12 +777,15 @@ def get_route_summary(
             if has_canje:
                 with_exchange += 1
 
-        route_user = route_users.get(route.AssignedUserId)
+        route_user = route_users.get(row_user)
         result.append({
             "routeId": route.RouteId,
             "name": route.Name,
-            "userId": route.AssignedUserId,
+            "userId": row_user,
             "userName": route_user.DisplayName if route_user else None,
+            # Fila de días prestados: la ruta es de otro trade; cuenta para `userId`.
+            "lent": lent_days is not None,
+            "ownerName": (route_users[route.AssignedUserId].DisplayName if lent_days is not None and route.AssignedUserId in route_users else None),
             "pdvs": len(pdv_ids),
             "planned": planned,
             "visited": len(visited_pdv_ids),
@@ -998,6 +1037,8 @@ def _close_month_core(db: Session, year: int, month: int, force: bool = False, o
         .distinct()
         .all()
     ]
+    # También los que solo trabajaron días prestados ese mes (sin ruta foco propia).
+    user_ids += sorted(_lent_holders(db, year, month) - set(user_ids))
 
     users_with_config = []
     users_skipped = []

@@ -18,6 +18,8 @@ from ..models import (
     User as UserModel,
 )
 from ..models.route import ROUTE_CAMPAIGN, ROUTE_REGULAR, route_is_live
+from sqlalchemy.exc import IntegrityError
+from ..services.route_lending import clear_lent, lent_day_owners, return_future_lent_days, set_lent_on_assign
 from ..models.audit import AuditEvent as AuditEventModel
 from ..models.channel import Channel as ChannelModel
 from ..utils.pagination import Page, PageParams, make_page, paginate
@@ -284,8 +286,53 @@ def _without_visits(db: Session, day_ids: list[int]) -> list[int]:
 
 def _delete_planned_days(db: Session, day_ids: list[int]) -> None:
     if day_ids:
+        clear_lent(db, day_ids)
         db.query(RouteDayPdvModel).filter(RouteDayPdvModel.RouteDayId.in_(day_ids)).delete(synchronize_session=False)
         db.query(RouteDayModel).filter(RouteDayModel.RouteDayId.in_(day_ids)).delete(synchronize_session=False)
+
+
+def _commit_days(db: Session) -> None:
+    """Commit de altas / movimientos de días. El índice único (RouteId, WorkDate,
+    AssignedUserId) puede saltar por una carrera entre dos pedidos: 409, no 500."""
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="La ruta ya tiene un día planificado esa fecha para ese trade")
+
+
+def _assign_days_to(db: Session, days: list, new_user: int) -> None:
+    """Pasa días futuros PLANIFICADOS a `new_user` sin dejarle dos días de la misma ruta
+    en la misma fecha (pasa cuando el dueño tenía su día y además había uno prestado a
+    otro, o al revés). Del par se conserva el que ya tiene ejecución; el otro se borra.
+    Si los dos la tienen, el que no era suyo queda como está. Limpia las marcas de préstamo."""
+    if not days:
+        return
+    route_ids = {d.RouteId for d in days}
+    moving_ids = {d.RouteDayId for d in days}
+    taken: dict[tuple, RouteDayModel] = {
+        (d.RouteId, d.WorkDate): d
+        for d in db.query(RouteDayModel).filter(
+            RouteDayModel.RouteId.in_(route_ids), RouteDayModel.AssignedUserId == new_user,
+            RouteDayModel.WorkDate >= min(d.WorkDate for d in days),
+        ).all()
+    }
+    for d in sorted(days, key=lambda x: (x.AssignedUserId != new_user, x.RouteDayId)):
+        key = (d.RouteId, d.WorkDate)
+        other = taken.get(key)
+        if other is None or other.RouteDayId == d.RouteDayId:
+            d.AssignedUserId = new_user
+            taken[key] = d
+            continue
+        # El borrado va ANTES de reasignar (el índice único no admite los dos a la vez).
+        if not _day_has_progress(db, d.RouteDayId):
+            _delete_planned_days(db, [d.RouteDayId])
+        elif other.Status == "PLANNED" and not _day_has_progress(db, other.RouteDayId):
+            _delete_planned_days(db, [other.RouteDayId])
+            d.AssignedUserId = new_user
+            taken[key] = d
+        # si los dos tienen ejecución, `d` conserva su trade: es historia de quien lo hizo
+    clear_lent(db, list(moving_ids))
 
 
 def _route_snapshot(r: RouteModel) -> dict:
@@ -654,6 +701,7 @@ def my_routes_detail(
     next_days = db.query(
         RouteDayModel.RouteId,
         RouteDayModel.WorkDate,
+        RouteDayModel.AssignedUserId,
     ).filter(
         RouteDayModel.RouteId.in_(route_ids),
         RouteDayModel.WorkDate >= today,
@@ -661,7 +709,11 @@ def my_routes_detail(
     ).order_by(RouteDayModel.WorkDate).all()
     # First upcoming day per route
     next_day_map: dict[int, str] = {}
-    for rid, wdate in next_days:
+    owner_of = {r.RouteId: r.AssignedUserId for r in routes}
+    for rid, wdate, day_user in next_days:
+        # En una ruta propia, un día prestado a otro trade no es "su" próximo día.
+        if owner_of.get(rid) == user_id and day_user != user_id:
+            continue
         if rid not in next_day_map:
             next_day_map[rid] = wdate.isoformat() if hasattr(wdate, "isoformat") else str(wdate)
 
@@ -751,16 +803,31 @@ def _assert_day_editable(db: Session, rd: RouteDayModel, *, deleting: bool = Fal
         raise HTTPException(status_code=409, detail="El día ya tiene visitas cargadas o está en curso, no se puede borrar")
 
 
-def _assert_day_owner(route: RouteModel | None, user_id: int) -> None:
-    """Un día de ruta es del trade dueño de la ruta. "Prestar" un solo día a otro trade
-    todavía no está disponible: el otro no ve esos PDVs (visible_pdv_ids mira el dueño del
-    PDV / de la ruta) y sus visitas no cuentan para nadie en el KPI. Para cambiar de trade
-    se reasigna la ruta entera. (start-today de activadores no pasa por acá.)"""
-    if route is not None and route.AssignedUserId is not None and user_id != route.AssignedUserId:
-        raise HTTPException(
-            status_code=400,
-            detail="Todavía no se puede asignar un solo día a otro trade: reasigná toda la ruta",
-        )
+def _assert_day_worker(db: Session, current_user: UserModel, rd: RouteDayModel) -> None:
+    """Ejecución de un día (estado del día y de sus PDVs): el trade que lo tiene a su nombre
+    —aunque la ruta sea de otro: día prestado— o alguien por encima en su jerarquía. El dueño
+    de la ruta NO, si ese día está a nombre de otro: con el celular desactualizado lo
+    marcaría como hecho y el que lo recibió ya no podría trabajarlo ni devolverlo."""
+    if rd.AssignedUserId == current_user.UserId:
+        return
+    role = (get_user_role(db, current_user.UserId) or "").lower()
+    if ROLE_HIERARCHY.get(role, 0) <= ROLE_HIERARCHY["vendedor"]:
+        raise HTTPException(status_code=403, detail="Ese día de ruta está a nombre de otro trade")
+    _get_day_and_route(db, current_user, rd.RouteDayId)
+
+
+def _assert_can_assign_day(db: Session, current_user: UserModel, route: RouteModel | None, user_id: int) -> None:
+    """Un día puede ir a nombre de un trade que no es el dueño de la ruta (día PRESTADO):
+    el destino tiene que estar en la jerarquía del que opera y, si es un préstamo, también
+    el dueño de la ruta (admin sin restricción). Vale también para ejecutivo / regional,
+    a los que `_assert_route_access` deja pasar sin mirar el equipo."""
+    owner = route.AssignedUserId if route is not None else None
+    if user_id == owner:
+        return
+    _assert_user_visible(db, current_user, user_id)
+    visible = visible_user_ids(db, current_user)
+    if visible is not None and owner is not None and owner not in visible:
+        raise HTTPException(status_code=403, detail="No puede prestar días de rutas fuera de su equipo")
 
 
 def _reassign_route_cascade(db: Session, r: RouteModel, new_user: int | None, today: _date) -> None:
@@ -787,9 +854,9 @@ def _reassign_route_cascade(db: Session, r: RouteModel, new_user: int | None, to
         # Desasignar: borrar días futuros planificados (hijos primero por FK)
         _delete_planned_days(db, _without_visits(db, [fd.RouteDayId for fd in future_days]))
     else:
-        # Reasignar: actualizar AssignedUserId en días futuros
-        for fd in future_days:
-            fd.AssignedUserId = new_user
+        # Reasignar: actualizar AssignedUserId en días futuros (también los que estaban
+        # prestados a otro trade: "toda la ruta de acá en adelante" pasa al nuevo dueño).
+        _assign_days_to(db, future_days, new_user)
 
 
 @router.get("/board", dependencies=[Depends(require_role("territory_manager"))])
@@ -829,7 +896,29 @@ def routes_board(
         role_by_user.setdefault(uid, rname)
 
     in_range = (RouteDayModel.WorkDate >= date_from, RouteDayModel.WorkDate <= date_to)
-    day_scope = in_range if visible is None else (*in_range, RouteDayModel.AssignedUserId.in_(visible))
+    lent_ids = lent_day_owners(db)
+    # Días prestados a un trade de OTRO equipo: el responsable del dueño de la ruta los tiene
+    # que seguir viendo (solo lectura, bajo la fila del dueño) — si no, el día "desaparece".
+    cross_ids: list[int] = []
+    if visible is not None and lent_ids:
+        marked = list(lent_ids)
+        for i in range(0, len(marked), 900):
+            cross_ids += [
+                row[0] for row in
+                db.query(RouteDayModel.RouteDayId)
+                .join(RouteModel, RouteModel.RouteId == RouteDayModel.RouteId)
+                .filter(
+                    RouteDayModel.RouteDayId.in_(marked[i:i + 900]), *in_range,
+                    RouteModel.AssignedUserId.in_(visible), RouteDayModel.AssignedUserId.notin_(visible),
+                )
+                .all()
+            ]
+    if visible is None:
+        day_scope = in_range
+    elif cross_ids:
+        day_scope = (*in_range, or_(RouteDayModel.AssignedUserId.in_(visible), RouteDayModel.RouteDayId.in_(cross_ids)))
+    else:
+        day_scope = (*in_range, RouteDayModel.AssignedUserId.in_(visible))
 
     day_rows = (
         db.query(RouteDayModel, RouteModel)
@@ -898,6 +987,13 @@ def routes_board(
     for r, n in live_q.all():
         routes_out[r.RouteId] = route_dict(r, int(n or 0), True)
 
+    def shown_name(uid: int | None) -> str | None:
+        """Nombre de un trade solo si está en la jerarquía del que mira; si no, rótulo neutro."""
+        if uid is None or uid not in user_by_id:
+            return None
+        return user_by_id[uid].DisplayName if (visible is None or uid in visible) else "otro equipo"
+
+    cross = set(cross_ids)
     days_out = []
     for rd, r in day_rows:
         routes_out.setdefault(r.RouteId, route_dict(r, None, False))
@@ -910,16 +1006,24 @@ def routes_board(
             "routeType": r.RouteType or ROUTE_REGULAR,
             "workDate": rd.WorkDate.isoformat(),
             "userId": rd.AssignedUserId,
+            # Día prestado: a nombre de un trade que no es el dueño de la ruta.
+            "ownerUserId": r.AssignedUserId,
+            "ownerName": shown_name(r.AssignedUserId),
+            "lent": rd.RouteDayId in lent_ids and r.AssignedUserId is not None and r.AssignedUserId != rd.AssignedUserId,
+            # Prestado a un trade fuera de la jerarquía del que mira: va en la fila del dueño.
+            "lentOut": rd.RouteDayId in cross,
+            "rowUserId": r.AssignedUserId if rd.RouteDayId in cross else rd.AssignedUserId,
+            "userName": shown_name(rd.AssignedUserId),
             "status": rd.Status,
             "pdvCount": total,
             "doneCount": done,
             "hasVisits": has_visits,
             # Se puede mover / borrar: planificado, de hoy en adelante y sin ejecución.
-            "locked": has_visits or started > 0 or rd.Status != "PLANNED" or rd.WorkDate < today,
+            "locked": has_visits or started > 0 or rd.Status != "PLANNED" or rd.WorkDate < today or rd.RouteDayId in cross,
         })
 
     # Filas: trades de campo activos visibles + cualquiera con rutas vigentes o días en el rango.
-    rep_ids = {d["userId"] for d in days_out}
+    rep_ids = {d["rowUserId"] for d in days_out}
     rep_ids |= {r["assignedUserId"] for r in routes_out.values() if r["isLive"] and r["assignedUserId"]}
     rep_ids |= {
         u.UserId for u in users
@@ -974,6 +1078,11 @@ def route_day_board_detail(route_day_id: int, db: Session = Depends(get_db), cur
         .all()
     )
     started = any(dp.ExecutionStatus != "PENDING" for dp, *_ in rows)
+    owner = (
+        db.query(UserModel).filter(UserModel.UserId == route.AssignedUserId).first()
+        if route.AssignedUserId and route.AssignedUserId != rd.AssignedUserId else None
+    )
+    _vis = visible_user_ids(db, current_user)
     return {
         "routeDayId": rd.RouteDayId,
         "routeId": route.RouteId,
@@ -985,6 +1094,9 @@ def route_day_board_detail(route_day_id: int, db: Session = Depends(get_db), cur
         "workDate": rd.WorkDate.isoformat(),
         "userId": rd.AssignedUserId,
         "userName": user.DisplayName if user else None,
+        "ownerUserId": route.AssignedUserId,
+        "ownerName": (owner.DisplayName if (_vis is None or owner.UserId in _vis) else "otro equipo") if owner else None,
+        "lent": owner is not None and route.AssignedUserId != rd.AssignedUserId and rd.RouteDayId in lent_day_owners(db),
         "status": rd.Status,
         "hasVisits": bool(visited),
         "locked": bool(visited) or started or rd.Status != "PLANNED" or rd.WorkDate < _today_ar(),
@@ -1121,7 +1233,16 @@ def my_route_forms(db: Session = Depends(get_db), current_user: UserModel = Depe
         .join(RouteFormModel, RouteFormModel.FormId == FormModel.FormId)
         .join(RouteModel, RouteModel.RouteId == RouteFormModel.RouteId)
         .filter(
-            RouteModel.AssignedUserId == current_user.UserId,
+            or_(
+                RouteModel.AssignedUserId == current_user.UserId,
+                # Rutas de otro dueño con un día a su nombre de hoy en adelante (día prestado).
+                RouteModel.RouteId.in_(
+                    db.query(RouteDayModel.RouteId).filter(
+                        RouteDayModel.AssignedUserId == current_user.UserId,
+                        RouteDayModel.WorkDate >= _today_ar(),
+                    )
+                ),
+            ),
             route_is_live(),
             FormModel.IsActive == True,  # noqa: E712
         )
@@ -1264,7 +1385,7 @@ def update_route(route_id: int, data: RouteUpdate, db: Session = Depends(get_db)
         _audit(db, current_user, "ROUTE_UPDATE", route_id,
                {"antes": {k: before[k] for k in diff}, "despues": {k: after[k] for k in diff}})
 
-    db.commit()
+    _commit_days(db)
     _MAP_CACHE.clear()
     db.refresh(r)
     return _route_to_response(r, db)
@@ -1290,6 +1411,7 @@ def delete_route(route_id: int, db: Session = Depends(get_db), current_user: Use
             {VisitModel.RouteDayId: None}, synchronize_session=False
         )
         db.query(RouteDayPdvModel).filter(RouteDayPdvModel.RouteDayId.in_(day_ids)).delete(synchronize_session=False)
+        clear_lent(db, day_ids)
     db.query(RouteDayModel).filter(RouteDayModel.RouteId == route_id).delete(synchronize_session=False)
     db.query(RoutePdvModel).filter(RoutePdvModel.RouteId == route_id).delete(synchronize_session=False)
     db.query(RouteFormModel).filter(RouteFormModel.RouteId == route_id).delete(synchronize_session=False)
@@ -1569,9 +1691,9 @@ def create_route_day(route_id: int, data: RouteDayCreate, current_user: UserMode
     user_id = data.AssignedUserId or getattr(r, "AssignedUserId", None)
     if not user_id:
         raise HTTPException(status_code=400, detail="Se requiere un Trade Marketer asignado")
-    _assert_day_owner(r, user_id)
-    if user_id != r.AssignedUserId:  # ruta sin asignar: el trade del día tiene que ser del equipo
-        _assert_user_visible(db, current_user, user_id)
+    _assert_can_assign_day(db, current_user, r, user_id)
+    if r.AssignedUserId is not None and user_id != r.AssignedUserId and data.WorkDate < _today_ar():
+        raise HTTPException(status_code=400, detail="No se puede prestar un día en una fecha que ya pasó")
     # Una ruta no se planifica dos veces el mismo día para el mismo trade (los editores
     # generan en lote y saltean los errores; el tablero muestra el mensaje). Otro usuario sí
     # puede tener su día de la misma ruta esa fecha (activadores, start-today).
@@ -1598,12 +1720,14 @@ def create_route_day(route_id: int, data: RouteDayCreate, current_user: UserMode
             Priority=rp.Priority,
         )
         db.add(rdp)
-    if data.Origin:
+    lent = set_lent_on_assign(db, rd.RouteDayId, user_id, r.AssignedUserId)
+    if data.Origin or lent:
         _audit(db, current_user, "ROUTE_DAY_CREATE", route_id, {
             "origen": data.Origin, "routeDayId": rd.RouteDayId,
             "despues": {"WorkDate": data.WorkDate, "AssignedUserId": user_id, "pdvs": len(route_pdvs)},
+            **({"prestado": {"de": r.AssignedUserId, "a": user_id}} if lent else {}),
         })
-    db.commit()
+    _commit_days(db)
     _MAP_CACHE.clear()
     db.refresh(rd)
     return rd
@@ -1634,7 +1758,7 @@ def start_route_today(route_id: int, current_user: UserModel = Depends(get_curre
     for rp in db.query(RoutePdvModel).filter(RoutePdvModel.RouteId == route_id).all():
         db.add(RouteDayPdvModel(RouteDayId=rd.RouteDayId, PdvId=rp.PdvId, PlannedOrder=rp.SortOrder, Priority=rp.Priority))
     _audit(db, current_user, "ROUTE_DAY_START", route_id, {"workDate": today.isoformat()})
-    db.commit()
+    _commit_days(db)
     db.refresh(rd)
     return rd
 
@@ -1663,6 +1787,7 @@ def delete_route_day(route_day_id: int, origin: str | None = None, current_user:
             "antes": {"WorkDate": rd.WorkDate, "AssignedUserId": rd.AssignedUserId, "Status": rd.Status},
         })
     db.query(RouteDayPdvModel).filter(RouteDayPdvModel.RouteDayId == route_day_id).delete()
+    clear_lent(db, [route_day_id])
     db.delete(rd)
     db.commit()
     _MAP_CACHE.clear()
@@ -1697,13 +1822,17 @@ def update_route_day(route_day_id: int, data: RouteDayUpdate, current_user: User
     if not rd:
         raise HTTPException(status_code=404, detail="Día de ruta no encontrado")
     route = db.query(RouteModel).filter(RouteModel.RouteId == rd.RouteId).first()
-    if route:
-        _assert_route_access(db, current_user, route)
 
     # Mover SOLO este día (tablero de control): otra fecha y/o otro trade.
     new_date = data.WorkDate if data.WorkDate is not None and data.WorkDate != rd.WorkDate else None
     new_user = data.AssignedUserId if data.AssignedUserId is not None and data.AssignedUserId != rd.AssignedUserId else None
-    if new_date is not None or new_user is not None:
+    moving = new_date is not None or new_user is not None
+    if moving:
+        if route:
+            _assert_route_access(db, current_user, route)
+    else:
+        _assert_day_worker(db, current_user, rd)
+    if moving:
         _assert_planner(db, current_user)
         _get_day_and_route(db, current_user, route_day_id)  # jerarquía (incluye ejecutivo / regional)
         if route:
@@ -1719,8 +1848,7 @@ def update_route_day(route_day_id: int, data: RouteDayUpdate, current_user: User
             if route and route.EndDate is not None and new_date > route.EndDate:
                 raise HTTPException(status_code=400, detail=f"La ruta termina el {route.EndDate.strftime('%d/%m/%Y')}")
         if new_user is not None:
-            _assert_day_owner(route, new_user)
-            _assert_user_visible(db, current_user, new_user)
+            _assert_can_assign_day(db, current_user, route, new_user)
         target_date, target_user = new_date or rd.WorkDate, new_user or rd.AssignedUserId
         if db.query(RouteDayModel.RouteDayId).filter(
             RouteDayModel.RouteId == rd.RouteId,
@@ -1736,15 +1864,23 @@ def update_route_day(route_day_id: int, data: RouteDayUpdate, current_user: User
             rd.AssignedUserId = new_user
         after = {"WorkDate": rd.WorkDate, "AssignedUserId": rd.AssignedUserId}
         diff = [k for k in after if after[k] != before[k]]
+        owner = route.AssignedUserId if route else None
+        marks = lent_day_owners(db)
+        was_lent = rd.RouteDayId in marks and owner is not None and before["AssignedUserId"] != owner
+        # La marca solo se escribe cuando ESTE pedido cambia el trade: mover de fecha un día
+        # que ya estaba a nombre de otro por un traspaso viejo no lo convierte en préstamo.
+        lent = set_lent_on_assign(db, rd.RouteDayId, rd.AssignedUserId, owner) if new_user is not None else was_lent
         _audit(db, current_user, "ROUTE_DAY_MOVE", rd.RouteId, {
             "routeDayId": rd.RouteDayId,
             "antes": {k: before[k] for k in diff}, "despues": {k: after[k] for k in diff},
+            # Préstamo del día a otro trade (o su devolución): el KPI 2 lo cuenta para quien lo tiene.
+            **({"prestado": {"duenoRuta": owner, "antes": was_lent, "despues": lent}} if (lent or was_lent) else {}),
         })
 
     if data.Status is not None:
         rd.Status = data.Status
-    db.commit()
-    if new_date is not None or new_user is not None:
+    _commit_days(db)
+    if moving:
         _MAP_CACHE.clear()
     db.refresh(rd)
     return rd
@@ -1864,7 +2000,7 @@ def shift_route_weekday(route_day_id: int, data: RouteDayShiftWeekday, current_u
         "antes": antes, "despues": despues,
         "eliminados": len(removed), "sinTocar": kept,
     })
-    db.commit()
+    _commit_days(db)
     _MAP_CACHE.clear()
     return {
         "routeId": route.RouteId,
@@ -1956,6 +2092,9 @@ def update_route_day_pdv(route_day_id: int, pdv_id: int, data: RouteDayPdvUpdate
     ).first()
     if not rdp:
         raise HTTPException(status_code=404, detail="PDV no encontrado en el día de ruta")
+    rd = db.query(RouteDayModel).filter(RouteDayModel.RouteDayId == route_day_id).first()
+    if rd:
+        _assert_day_worker(db, current_user, rd)
     if data.ExecutionStatus is not None:
         rdp.ExecutionStatus = data.ExecutionStatus
     db.commit()
@@ -2029,8 +2168,9 @@ def transfer_portfolio(
                 "motivo": "traspaso de cartera completa",
             })
             r.AssignedUserId = to_id
-        for d in days:
-            d.AssignedUserId = to_id
+        _assign_days_to(db, days, to_id)  # los días prestados también pasan al nuevo dueño (sin duplicar)
+        # Los días que el trade saliente tenía prestados de OTRAS rutas vuelven a sus dueños.
+        return_future_lent_days(db, data.from_user_id, today)
         db.query(PDVModel).filter(PDVModel.AssignedUserId == data.from_user_id).update(
             {PDVModel.AssignedUserId: to_id}, synchronize_session=False
         )
@@ -2090,7 +2230,7 @@ def transfer_portfolio(
             "rutas": [r["RouteId"] for r in summary["routes"]],
         }, ensure_ascii=False),
     ))
-    db.commit()
+    _commit_days(db)
     _MAP_CACHE.clear()
     return summary
 

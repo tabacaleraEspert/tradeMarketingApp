@@ -566,10 +566,14 @@ def create_visit(
     # ataría y marcaría EN CURSO un día que todavía no llegó. Días pasados se respetan
     # (visitas offline que sincronizan después). Descartado, sigue el auto-resolve de abajo.
     route_day_id = data.RouteDayId
+    day_reassigned = False
     if route_day_id:
         from ..models.route import today_ar
         sent_day = db.query(RouteDayModel).filter(RouteDayModel.RouteDayId == route_day_id).first()
-        if sent_day is None or sent_day.AssignedUserId != data.UserId or sent_day.WorkDate > today_ar():
+        # Día que ahora es de otro trade (prestado / reasignado): la visita NO lo toca —ni lo
+        # ata ni mueve el avance de sus PDVs, que son de quien lo tiene— y se le avisa a la app.
+        day_reassigned = sent_day is not None and sent_day.AssignedUserId != data.UserId
+        if sent_day is None or day_reassigned or sent_day.WorkDate > today_ar():
             route_day_id = None
 
     v = VisitModel(
@@ -618,6 +622,7 @@ def create_visit(
     # Carry over BACKLOG actions from previous visits to this PDV
     _carry_over_backlog(v, db)
 
+    v.RouteDayReassigned = day_reassigned  # atributo de respuesta, no es columna
     return v
 
 

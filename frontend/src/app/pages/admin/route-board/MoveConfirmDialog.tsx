@@ -41,6 +41,7 @@ export function MoveConfirmDialog({
   const fromName = fromRep?.name ?? "—";
   const toName = toRep?.name ?? "—";
   const isCampaign = (route?.routeType ?? day.routeType) === "campaign";
+  const ownerName = day.ownerName ?? "su dueño";
 
   const wholeLines: string[] = [];
   if (plan.dateChanged) {
@@ -76,7 +77,18 @@ export function MoveConfirmDialog({
           </p>
         )}
 
-        {day.workDate === today && (
+        {day.workDate === today && plan.lends && plan.repChanged && (
+          <p className="flex items-start gap-2 rounded-lg border border-red-300 bg-red-50 dark:bg-red-950/30 dark:border-red-800 px-3 py-2 text-sm text-red-900 dark:text-red-200" data-testid="move-lend-today-warning">
+            <AlertTriangle size={16} className="mt-0.5 shrink-0" />
+            <span>
+              <strong className="font-semibold">Estás prestando el día de HOY.</strong> {fromName} puede estar trabajándolo ahora:
+              avisale antes de confirmar. Desde este momento el día es de {toName}; lo que {fromName} cargue en esos PDVs se
+              guarda, pero no cuenta en este día.
+            </span>
+          </p>
+        )}
+
+        {day.workDate === today && !(plan.lends && plan.repChanged) && (
           <p className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-800 px-3 py-2 text-sm text-amber-900 dark:text-amber-200" data-testid="move-today-warning">
             <AlertTriangle size={16} className="mt-0.5 shrink-0" />
             <span>
@@ -101,6 +113,19 @@ export function MoveConfirmDialog({
               <span className="mt-0.5 block text-sm text-muted-foreground">
                 Mueve únicamente la visita del {shortDate(day.workDate)}. La ruta, su frecuencia y sus otros días no cambian.
               </span>
+              {plan.lends && (
+                <span className="mt-1 block text-sm text-muted-foreground" data-testid="move-lend-note">
+                  <strong className="font-semibold text-foreground">Día prestado a {toName}:</strong> ese día lo ve y lo trabaja{" "}
+                  {toName} en su celular, y cuenta para {toName} en los 5 KPIs del variable: esos PDVs entran en su mes. A{" "}
+                  {ownerName} le salen del mes solo los PDVs que no tenga planificados en otro día propio de esta ruta. La ruta
+                  sigue siendo de {ownerName}.
+                </span>
+              )}
+              {plan.returns && (
+                <span className="mt-1 block text-sm text-muted-foreground" data-testid="move-return-note">
+                  El día vuelve a {toName}, el dueño de la ruta.
+                </span>
+              )}
             </button>
           ) : (
             plan.dayOnlyReason && (

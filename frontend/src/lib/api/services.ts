@@ -1116,6 +1116,9 @@ export interface RouteSummaryRow {
   withMaterial: number;
   sellsLoose: number;
   withExchange: number;
+  /** Fila de días prestados: la ruta es de `ownerName`, los días los hizo `userName`. */
+  lent?: boolean;
+  ownerName?: string | null;
 }
 
 export interface WeeklyActivityVisit {

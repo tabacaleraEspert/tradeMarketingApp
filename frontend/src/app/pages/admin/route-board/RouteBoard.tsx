@@ -18,6 +18,7 @@ import {
   dowLong,
   dowShort,
   filterAndGroupReps,
+  boardRowUser,
   groupByCell,
   mondayOf,
   overlapText,
@@ -71,6 +72,9 @@ const DayChip = memo(function DayChip({
     [day],
   );
   const state = chipState(day, today);
+  // El día está a nombre de un trade que no es el dueño de la ruta (prestado desde el tablero).
+  const lentOut = !!day.lentOut;
+  const foreignOwner = !lentOut && day.ownerUserId != null && day.ownerUserId !== day.userId;
   const stateLabel =
     state === "done" ? "Completada" : state === "progress" ? "Con visitas" : state === "missed" ? "Sin visitas" : "Planificada";
   return (
@@ -80,7 +84,8 @@ const DayChip = memo(function DayChip({
       onClick={() => onOpen(day)}
       data-testid={`chip-${day.routeDayId}`}
       data-state={state}
-      title={`${day.routeName} · ${day.pdvCount} PDV · ${stateLabel}${day.locked ? " (no se puede mover)" : " — arrastrá para mover"}`}
+      data-lent={foreignOwner ? "true" : undefined}
+      title={`${day.routeName} · ${day.pdvCount} PDV · ${stateLabel}${foreignOwner ? ` · ruta de ${day.ownerName ?? "otro trade"}${day.lent ? " (día prestado)" : ""}` : ""}${lentOut ? ` · prestado a ${day.userName ?? "otro equipo"}` : ""}${day.locked ? " (no se puede mover)" : " — arrastrá para mover"}`}
       className={`w-full text-left rounded-md border px-2 py-1.5 text-xs transition-shadow ${CHIP_STYLE[state]} ${
         day.locked ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"
       } ${isDragging ? "opacity-40" : ""}`}
@@ -97,6 +102,22 @@ const DayChip = memo(function DayChip({
         {day.routeType === "campaign" && (
           <span className="rounded bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300 px-1 font-semibold leading-4">
             Campaña
+          </span>
+        )}
+        {foreignOwner && (
+          <span
+            data-testid={`lent-${day.routeDayId}`}
+            className="min-w-0 truncate rounded bg-violet-100 text-violet-800 dark:bg-violet-950/60 dark:text-violet-300 px-1 font-semibold leading-4"
+          >
+            de {day.ownerName ?? "otro trade"}
+          </span>
+        )}
+        {lentOut && (
+          <span
+            data-testid={`lent-out-${day.routeDayId}`}
+            className="min-w-0 truncate rounded bg-violet-100 text-violet-800 dark:bg-violet-950/60 dark:text-violet-300 px-1 font-semibold leading-4"
+          >
+            prestado a {day.userName ?? "otro equipo"}
           </span>
         )}
       </span>
@@ -237,7 +258,7 @@ export function RouteBoard() {
         search,
         zone,
         onlyWithDays,
-        repsWithDays: new Set(days.map((d) => d.userId)),
+        repsWithDays: new Set(days.map((d) => boardRowUser(d))),
       }),
     [data, search, zone, onlyWithDays, days],
   );
@@ -280,13 +301,16 @@ export function RouteBoard() {
     setMoving(true);
     try {
       if (scope === "day") {
-        // Con cambio de trade solo llega acá cuando el destino es el dueño de la ruta
-        // (planMove): el servidor rechaza prestar un día suelto a otro trade.
+        // Con cambio de trade a alguien que no es el dueño de la ruta, el día queda PRESTADO.
         await routesApi.updateDay(day.routeDayId, {
           ...(plan.dateChanged ? { WorkDate: targetDate } : {}),
           ...(plan.repChanged ? { AssignedUserId: targetUserId } : {}),
         });
-        toast.success(`Día movido a ${shortDate(targetDate)}${plan.repChanged ? ` · ${targetName}` : ""}`);
+        toast.success(
+          plan.lends && plan.repChanged
+            ? `Día del ${shortDate(targetDate)} prestado a ${targetName}`
+            : `Día movido a ${shortDate(targetDate)}${plan.repChanged ? ` · ${targetName}` : ""}`,
+        );
       } else if (plan.dateChanged) {
         // Día de la semana (+ reasignación si cambió el trade): una sola operación en el servidor.
         const res = await routesApi.shiftWeekday(day.routeDayId, targetDate, plan.repChanged ? targetUserId : undefined);
@@ -323,7 +347,8 @@ export function RouteBoard() {
     if (!addTarget) return;
     const { rep, date } = addTarget;
     await routesApi.createDay(route.routeId, { WorkDate: date, AssignedUserId: rep.userId, Origin: "board" });
-    toast.success(`"${route.name}" planificada el ${shortDate(date)} para ${rep.name}`);
+    const lent = route.assignedUserId != null && route.assignedUserId !== rep.userId;
+    toast.success(`"${route.name}" planificada el ${shortDate(date)} para ${rep.name}${lent ? " (día prestado)" : ""}`);
     setAddTarget(null);
     warnIfOverlap(await reload(), rep.userId, date);
   };
@@ -479,6 +504,7 @@ export function RouteBoard() {
           rep={addTarget.rep}
           date={addTarget.date}
           routes={data.routes}
+          repNames={new Map(data.reps.map((r) => [r.userId, r.name]))}
           plannedRouteIds={new Set(
             days.filter((d) => d.workDate === addTarget.date && d.userId === addTarget.rep.userId).map((d) => d.routeId),
           )}

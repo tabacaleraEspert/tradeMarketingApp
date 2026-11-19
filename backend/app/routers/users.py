@@ -291,6 +291,11 @@ def update_user(user_id: int, data: UserUpdate, db: Session = Depends(get_db)):
     role_name = dump.pop("RoleName", None)
     if dump.get("VisitFlow", "full") is None:
         dump.pop("VisitFlow")  # null explícito = no cambiar (columna NOT NULL)
+    if dump.get("IsActive") is False and user.IsActive:
+        # Se desactiva: los días que tenía prestados de hoy en adelante vuelven a sus dueños.
+        from ..models.route import today_ar
+        from ..services.route_lending import return_future_lent_days
+        return_future_lent_days(db, user.UserId, today_ar())
     for k, v in dump.items():
         setattr(user, k, v)
     if role_name:
@@ -332,6 +337,12 @@ def delete_user(
     db.query(RouteModel).filter(RouteModel.CreatedByUserId == user_id).update(
         {RouteModel.CreatedByUserId: None}, synchronize_session=False
     )
+    # Los días que tenía PRESTADOS (de rutas de otros) de hoy en adelante vuelven al dueño
+    # de la ruta; el resto de sus días pasa al manager como siempre.
+    from ..models.route import today_ar
+    from ..services.route_lending import return_future_lent_days
+    return_future_lent_days(db, user_id, today_ar())
+    db.flush()
     db.query(RouteDayModel).filter(RouteDayModel.AssignedUserId == user_id).update(
         {RouteDayModel.AssignedUserId: manager_id or current_user.UserId}, synchronize_session=False
     )

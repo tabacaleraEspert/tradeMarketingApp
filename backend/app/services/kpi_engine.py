@@ -60,6 +60,7 @@ from ..models import (
 )
 from ..models.route import route_is_live
 from .pop_materials import espert_only_applies, is_espert_pop
+from .route_lending import lent_days_in_month
 
 # Niveles de rúbrica, de más bajo a más alto.
 LEVELS = ("regular", "bueno", "muy_bueno", "excelente")
@@ -301,11 +302,25 @@ def _resolve_communication_rules(db: Session, user_id: int, zone_id, ref_date: d
 # ---------------------------------------------------------------------------
 
 def focus_universe(db: Session, user_id: int, year: int, month: int) -> set:
-    """PDVs distintos en `RoutePdv` de rutas `IsFocus=true, IsActive=true,
-    AssignedUserId=user_id`.
+    """Universo de los KPIs 1, 3, 4 y 5 del usuario en el mes.
 
-    `year`/`month` se reciben por simetría con el resto del motor, pero hoy no
-    filtran nada: la asignación de ruta no está versionada en el tiempo.
+    Regla de siempre: PDVs activos distintos en `RoutePdv` de rutas `IsFocus=true`,
+    vigentes, con `AssignedUserId=user_id` (la asignación de ruta no está versionada en
+    el tiempo: `year`/`month` no filtran nada).
+
+    Días PRESTADOS desde el tablero ("la visita es del que la hizo", 19-11-2026; ver
+    §3.1 de docs/tablero-tmr-diseno.md). Solo si en el mes hay días con marca de
+    préstamo que tocan al usuario (`route_lending.lent_days_in_month`):
+
+    - El que RECIBE el día suma a su universo de ese mes los PDVs planificados
+      (`RouteDayPdv`) en los días que le prestaron. Sus visitas del mes a esos PDVs
+      cuentan igual que las de sus PDVs propios.
+    - El DUEÑO pierde de su universo de ese mes un PDV de la ruta solo si TODOS los
+      días del mes de esa ruta que lo tenían planificado fueron prestados (no tuvo ni
+      un día propio para visitarlo). Si conserva al menos un día con ese PDV, o el PDV
+      está en otra ruta foco suya, sigue en su universo y solo cuentan sus visitas.
+
+    Sin marcas el resultado es exactamente el histórico (misma query, ningún paso más).
     """
     rows = (
         db.query(RoutePdv.PdvId)
@@ -318,7 +333,61 @@ def focus_universe(db: Session, user_id: int, year: int, month: int) -> set:
         .distinct()
         .all()
     )
-    return {r[0] for r in rows}
+    universe = {r[0] for r in rows}
+
+    start, end = _month_range(year, month)
+    lent = [row for row in lent_days_in_month(db, start, end) if row[3] == user_id or row[4] == user_id]
+    if not lent:
+        return universe
+    return _apply_lent_days(db, user_id, universe, lent, start, end)
+
+
+def _apply_lent_days(db: Session, user_id: int, universe: set, lent: list, start: date, end: date) -> set:
+    """Ajuste del universo por días prestados (ver `focus_universe`). `lent` = filas de
+    `lent_days_in_month` donde el usuario es el trade del día o el dueño de la ruta."""
+    lent_in_ids = [rd_id for rd_id, _wd, _route, day_user, _owner in lent if day_user == user_id]
+    lent_out = {rd_id: route_id for rd_id, _wd, route_id, day_user, owner in lent if owner == user_id and day_user != user_id}
+    result = set(universe)
+
+    if lent_out:
+        # Por ruta con días prestados: PDVs cuyo plan del mes cae ENTERO en días prestados.
+        route_ids = sorted(set(lent_out.values()))
+        days_of_pdv: dict = {}
+        for rd_id, route_id, pdv_id in (
+            db.query(RouteDay.RouteDayId, RouteDay.RouteId, RouteDayPdv.PdvId)
+            .join(RouteDayPdv, RouteDayPdv.RouteDayId == RouteDay.RouteDayId)
+            .filter(RouteDay.RouteId.in_(route_ids), RouteDay.WorkDate >= start, RouteDay.WorkDate < end)
+            .all()
+        ):
+            days_of_pdv.setdefault((route_id, pdv_id), set()).add(rd_id)
+        fully_lent = {key for key, day_ids in days_of_pdv.items() if day_ids <= set(lent_out)}
+        candidates = {pdv_id for _route, pdv_id in fully_lent} & result
+        if candidates:
+            # El PDV se va solo si TODAS las rutas foco vigentes del dueño que lo tienen lo
+            # prestaron entero (en otra ruta suya sigue siendo suyo).
+            keeps = {
+                pdv_id for route_id, pdv_id in
+                db.query(RoutePdv.RouteId, RoutePdv.PdvId)
+                .join(Route, Route.RouteId == RoutePdv.RouteId)
+                .filter(
+                    Route.IsFocus == True, route_is_live(), Route.AssignedUserId == user_id,  # noqa: E712
+                    RoutePdv.PdvId.in_(candidates),
+                )
+                .all()
+                if (route_id, pdv_id) not in fully_lent
+            }
+            result -= candidates - keeps
+
+    if lent_in_ids:
+        result |= {
+            pdv_id for (pdv_id,) in
+            db.query(RouteDayPdv.PdvId)
+            .join(PDV, PDV.PdvId == RouteDayPdv.PdvId)
+            .filter(RouteDayPdv.RouteDayId.in_(lent_in_ids), PDV.IsActive == True)  # noqa: E712
+            .distinct()
+            .all()
+        }
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -580,6 +649,43 @@ def _kpi1_cobertura(coverage_scores: dict, universe: set) -> tuple[int, int]:
     return numerator, len(universe)
 
 
+def planned_route_days(db: Session, user_id: int, year: int, month: int) -> list:
+    """`(RouteDayId, WorkDate)` de los días de ruta foco que le cuentan a `user_id` en el
+    mes para el KPI 2 (numerador y denominador). Única definición, la usan
+    `effective_visit_ids(require_planned_day=True)` y `_kpi2_efectividad`.
+
+    Regla de siempre: los días de las rutas foco vigentes ASIGNADAS al usuario
+    (`Route.AssignedUserId`), sin mirar a nombre de quién está cada `RouteDay`.
+
+    Excepción (19-11-2026, "la visita es del que la hizo"): un día PRESTADO desde el
+    tablero de rutas —marca explícita, ver `services/route_lending.py`— cuenta para el
+    trade que lo tiene a su nombre (`RouteDay.AssignedUserId`) y deja de contar para el
+    dueño de la ruta. La ruta tiene que ser foco y estar vigente igual que siempre.
+
+    NO se usa `RouteDay.AssignedUserId` a secas: en rutas reasignadas los días pasados
+    conservan al trade anterior, y guiarse por ese campo cambiaría la variable de todos
+    los traspasos. Sin días marcados como prestados el resultado es idéntico al
+    histórico (misma query, ningún paso más). Los días prestados del mes salen de
+    `route_lending.lent_days_in_month` (ruta foco, vigente, no de campaña; memoizado
+    por sesión y mes), la misma fuente que usa `focus_universe`."""
+    start, end = _month_range(year, month)
+    own = (
+        db.query(RouteDay.RouteDayId, RouteDay.WorkDate)
+        .join(Route, Route.RouteId == RouteDay.RouteId)
+        .filter(
+            Route.IsFocus == True, route_is_live(), Route.AssignedUserId == user_id,  # noqa: E712
+            RouteDay.WorkDate >= start, RouteDay.WorkDate < end,
+        )
+        .all()
+    )
+    lent = lent_days_in_month(db, start, end)
+    if not lent:
+        return [(rd_id, work_date) for rd_id, work_date in own]
+    lent_out = {rd_id for rd_id, _wd, _route, day_user, owner in lent if owner == user_id and day_user != user_id}
+    lent_in = [(rd_id, wd) for rd_id, wd, _route, day_user, _owner in lent if day_user == user_id]
+    return [(rd_id, work_date) for rd_id, work_date in own if rd_id not in lent_out] + lent_in
+
+
 def effective_visit_ids(
     db: Session, user_id: int, year: int, month: int, *, require_planned_day: bool
 ) -> set:
@@ -596,7 +702,8 @@ def effective_visit_ids(
     `require_planned_day`:
     - `True` (el criterio que PAGA — KPI 2 y, desde A3, `/kpi/route-summary`): la
       visita debe estar atada a un `RouteDay` de una ruta foco activa asignada a
-      `user_id`, ese `RouteDay` debe tener planificado ese mismo PDV
+      `user_id` (o prestado a `user_id` desde el tablero, y no prestado a otro — ver
+      `planned_route_days`), ese `RouteDay` debe tener planificado ese mismo PDV
       (`RouteDayPdv`), y `OpenedAt` (convertido a fecha de Argentina, ver
       `_to_business_date`) debe coincidir con el `WorkDate` de ese `RouteDay` — una
       visita de otro usuario, o atada a un RouteDay de otro día, no acredita como
@@ -615,16 +722,7 @@ def effective_visit_ids(
             .all()
         )
     else:
-        start, end = _month_range(year, month)
-        route_days = (
-            db.query(RouteDay.RouteDayId, RouteDay.WorkDate)
-            .join(Route, Route.RouteId == RouteDay.RouteId)
-            .filter(
-                Route.IsFocus == True, route_is_live(), Route.AssignedUserId == user_id,  # noqa: E712
-                RouteDay.WorkDate >= start, RouteDay.WorkDate < end,
-            )
-            .all()
-        )
+        route_days = planned_route_days(db, user_id, year, month)
         if not route_days:
             return set()
         work_date_by_rd = {rd_id: work_date for rd_id, work_date in route_days}
@@ -680,17 +778,7 @@ def effective_visit_ids(
 
 
 def _kpi2_efectividad(db: Session, user_id: int, year: int, month: int) -> tuple[int, int]:
-    start, end = _month_range(year, month)
-    route_day_ids = [
-        rd_id for (rd_id,) in
-        db.query(RouteDay.RouteDayId)
-        .join(Route, Route.RouteId == RouteDay.RouteId)
-        .filter(
-            Route.IsFocus == True, route_is_live(), Route.AssignedUserId == user_id,  # noqa: E712
-            RouteDay.WorkDate >= start, RouteDay.WorkDate < end,
-        )
-        .all()
-    ]
+    route_day_ids = [rd_id for rd_id, _work_date in planned_route_days(db, user_id, year, month)]
     if not route_day_ids:
         return 0, 0
 

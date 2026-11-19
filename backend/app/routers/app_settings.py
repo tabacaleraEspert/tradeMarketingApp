@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..auth import require_role
 from ..models.app_setting import AppSetting
+from ..services.route_lending import is_reserved_setting_key
 
 router = APIRouter(prefix="/settings", tags=["Configuración"])
 
@@ -48,13 +49,15 @@ def list_settings(db: Session = Depends(get_db)):
             result.append(SettingRead(Key=key, Value=default_val, Description=desc))
     # Also include any custom settings not in DEFAULTS
     for s in existing.values():
-        if s.Key not in DEFAULTS:
+        if s.Key not in DEFAULTS and not is_reserved_setting_key(s.Key):
             result.append(s)
     return result
 
 
 @router.get("/{key}", response_model=SettingRead)
 def get_setting_endpoint(key: str, db: Session = Depends(get_db)):
+    if is_reserved_setting_key(key):
+        raise HTTPException(404, "Setting no encontrado")
     row = db.query(AppSetting).filter(AppSetting.Key == key).first()
     if row:
         return row
@@ -66,6 +69,9 @@ def get_setting_endpoint(key: str, db: Session = Depends(get_db)):
 
 @router.put("/{key}", response_model=SettingRead, dependencies=[Depends(require_role("territory_manager"))])
 def update_setting(key: str, data: SettingUpdate, db: Session = Depends(get_db)):
+    if is_reserved_setting_key(key):
+        # Marcas internas (días de ruta prestados): impactan en el KPI 2, solo las escribe el tablero.
+        raise HTTPException(403, "Setting reservado")
     row = db.query(AppSetting).filter(AppSetting.Key == key).first()
     if row:
         row.Value = data.Value

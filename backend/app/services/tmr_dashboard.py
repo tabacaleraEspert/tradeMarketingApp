@@ -182,6 +182,8 @@ class TmrContext:
     pdv_by_id: dict = field(default_factory=dict)
     channel_names: dict = field(default_factory=dict)
     planned_by_route: dict = field(default_factory=dict)
+    # Días prestados A usuarios del contexto: [(Route, user_id, [pdv_ids])] — fila "prestada".
+    lent_rows: list = field(default_factory=list)
     visits: list = field(default_factory=list)
     visits_by_user: dict = field(default_factory=dict)
     visits_count_by_pdv: dict = field(default_factory=dict)
@@ -282,10 +284,41 @@ def load_context(
         ctx.route_of_pdv.setdefault((r.AssignedUserId, pdv_id), r.Name)
         ctx.route_id_of_pdv.setdefault((r.AssignedUserId, pdv_id), route_id)
 
+    # Días PRESTADOS del período (tablero de rutas) — misma fuente que el motor que paga
+    # (`route_lending.lent_days_in_month`): salen del plan del dueño y arman una fila
+    # "prestada" para el trade que los tiene (con los PDVs planificados esos días).
+    from .route_lending import lent_days_in_month
+
+    lent_month = lent_days_in_month(db, d_start, d_end)
+    lent_out = {row[0] for row in lent_month}
+    lent_in: dict = defaultdict(list)
+    for rd_id, _wd, r_id, day_user, _owner in lent_month:
+        if day_user in user_ids:
+            lent_in[(r_id, day_user)].append(rd_id)
+    if lent_in:
+        lent_routes = {r.RouteId: r for r in db.query(Route).filter(Route.RouteId.in_({k[0] for k in lent_in})).all()}
+        for (r_id, uid), day_ids in sorted(lent_in.items()):
+            route = lent_routes.get(r_id)
+            if route is None:
+                continue
+            pdv_ids = sorted({
+                pid for (pid,) in
+                db.query(RouteDayPdv.PdvId)
+                .join(PDV, PDV.PdvId == RouteDayPdv.PdvId)
+                .filter(RouteDayPdv.RouteDayId.in_(day_ids), PDV.IsActive == True)  # noqa: E712
+                .all()
+            })
+            ctx.lent_rows.append((route, uid, pdv_ids))
+            for pid in pdv_ids:
+                ctx.universe_by_user[uid].add(pid)
+                ctx.route_of_pdv.setdefault((uid, pid), f"{route.Name} (prestada)")
+                ctx.route_id_of_pdv.setdefault((uid, pid), r_id)
+
     # La ficha completa de cada PDV (~5k filas) solo la necesitan `routes` y
     # `pdvs`; `team` trabaja con los conteos del universo, así que se saltea.
     if with_coverage:
         all_pdv_ids = {p for pdvs in ctx.pdvs_by_route.values() for p in pdvs}
+        all_pdv_ids |= {p for _r, _u, pdvs in ctx.lent_rows for p in pdvs}
         ctx.channel_names = {c.ChannelId: c.Name for c in db.query(Channel).all()}
         ctx.pdv_by_id = {
             p.PdvId: p
@@ -304,7 +337,8 @@ def load_context(
         if route_ids
         else []
     )
-    route_of_day = {rd_id: r_id for rd_id, r_id in route_days}
+    # Los días prestados no son plan del dueño de la ruta.
+    route_of_day = {rd_id: r_id for rd_id, r_id in route_days if rd_id not in lent_out}
     ctx.planned_by_route = defaultdict(set)
     planned_rows = (
         db.query(RouteDayPdv.RouteDayId, RouteDayPdv.PdvId)
@@ -592,6 +626,12 @@ def build_team(
     # efectividad: tiene que ser subconjunto de los planificados, si no el
     # porcentaje pasa de 100 (un vendedor que cumple el plan y ademas visita
     # PDVs de su ruta no agendados ese mes daba 115%).
+    # Los días prestados a otro trade no son plan del dueño (igual que en el motor). Lo que
+    # hizo el que los recibió se ve en la pestaña Rutas (fila "prestada"), no en estos totales.
+    from .route_lending import lent_days_in_month
+
+    _lent_ids = sorted({row[0] for row in lent_days_in_month(db, d_start, d_end)})[:900]
+    not_lent = (RouteDay.RouteDayId.notin_(_lent_ids),) if _lent_ids else ()
     vis_plan_by_user = dict(
         db.query(Visit.UserId, func.count(func.distinct(Visit.PdvId)))
         .join(RouteDayPdv, RouteDayPdv.PdvId == Visit.PdvId)
@@ -604,6 +644,7 @@ def build_team(
             route_is_live(),  # noqa: E712
             RouteDay.WorkDate >= d_start,
             RouteDay.WorkDate < d_end,
+            *not_lent,
         )
         .group_by(Visit.UserId)
         .all()
@@ -633,6 +674,7 @@ def build_team(
             route_is_live(),  # noqa: E712
             RouteDay.WorkDate >= d_start,
             RouteDay.WorkDate < d_end,
+            *not_lent,
         )
         .group_by(Route.AssignedUserId)
         .all()
@@ -789,10 +831,10 @@ def build_routes(
     all_prod_names = sorted({name for (_u, _p, name) in ctx.latest})
 
     rutas = []
-    for r in ctx.routes:
-        uid = r.AssignedUserId
-        pdv_list = ctx.pdvs_by_route[r.RouteId]
-        planned = ctx.planned_by_route.get(r.RouteId, set())
+    entries = [(r, r.AssignedUserId, ctx.pdvs_by_route[r.RouteId], ctx.planned_by_route.get(r.RouteId, set()), False) for r in ctx.routes]
+    # Fila "prestada": días de una ruta de otro trade que hizo este; todos sus PDVs estaban planificados.
+    entries += [(r, uid, pdvs, set(pdvs), True) for r, uid, pdvs in ctx.lent_rows]
+    for r, uid, pdv_list, planned, is_lent in entries:
         visited = [p for p in pdv_list if ctx.visits_count_by_pdv.get((uid, p), 0) > 0]
         # Solo los planificados que se visitaron cuentan para la efectividad.
         vis_plan = len(planned & set(visited))
@@ -812,7 +854,8 @@ def build_routes(
         comps = [ctx.completitud(uid, p) for p in pdv_list]
         row = {
             "route_id": r.RouteId,
-            "nombre": r.Name,
+            "nombre": f"{r.Name} (prestada)" if is_lent else r.Name,
+            "prestada": is_lent,
             "trade": ctx.name_of.get(uid, ""),
             "user_id": uid,
             "zona": ctx.zone_names.get(r.ZoneId, "") or ctx.zone_of.get(uid, ""),

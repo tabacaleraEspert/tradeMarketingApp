@@ -19,6 +19,17 @@ export interface BoardDay {
   /** "YYYY-MM-DD" */
   workDate: string;
   userId: number;
+  /** Dueño de la ruta. Si no es `userId`, el día está a nombre de otro trade. */
+  ownerUserId: number | null;
+  ownerName: string | null;
+  /** Día PRESTADO desde el tablero: cuenta (visitas y los 5 KPIs) para `userId`, no para el dueño. */
+  lent: boolean;
+  /** Prestado a un trade fuera de la jerarquía del que mira: se muestra en la fila del dueño, solo lectura. */
+  lentOut?: boolean;
+  /** Fila del tablero donde va el día (`userId`, o el dueño de la ruta si `lentOut`). */
+  rowUserId?: number | null;
+  /** Nombre de `userId`; "otro equipo" si está fuera de la jerarquía del que mira. */
+  userName?: string | null;
   status: string;
   pdvCount: number;
   doneCount: number;
@@ -72,6 +83,10 @@ export interface BoardDayDetail {
   workDate: string;
   userId: number;
   userName: string | null;
+  /** Dueño de la ruta cuando no es el trade del día (día a nombre de otro). */
+  ownerUserId: number | null;
+  ownerName: string | null;
+  lent: boolean;
   status: string;
   hasVisits: boolean;
   locked: boolean;

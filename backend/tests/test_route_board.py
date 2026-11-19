@@ -2,6 +2,8 @@
 (PATCH /routes/days/{id} con WorkDate / AssignedUserId), quitar un PDV de un día,
 guarda de duplicados al crear días y cambio de día de la semana de toda la ruta."""
 import json
+
+import pytest
 import uuid
 from datetime import timedelta
 
@@ -298,20 +300,33 @@ def test_crear_dia_duplicado_409_y_no_duplica(client):
     assert len(creates) == 1 and creates[0]["origen"] == "board" and creates[0]["despues"]["WorkDate"] == MONDAY.isoformat()
 
 
-def test_crear_dia_solo_para_el_dueno_de_la_ruta(client):
-    """Prestar un día a otro trade no está disponible: el día es del dueño de la ruta."""
+def test_crear_dia_para_otro_trade_es_un_prestamo_dentro_de_la_jerarquia(client):
     team = _team(client)
     mgr, mine, mine2, other = team["mgr"], team["mine"], team["mine2"], team["other"]
     r = _route(client, mine["UserId"], pdvs=1)
     hdr = _login(client, mgr["Email"])
-    for target in (mine2, other):  # ni dentro ni fuera del equipo
-        resp = client.post(f"/routes/{r['RouteId']}/days", json={"WorkDate": MONDAY.isoformat(), "AssignedUserId": target["UserId"]}, headers=hdr)
-        assert resp.status_code == 400 and "reasigná toda la ruta" in resp.json()["detail"]
-    assert client.post(f"/routes/{r['RouteId']}/days", json={"WorkDate": MONDAY.isoformat(), "AssignedUserId": mine["UserId"]}, headers=hdr).status_code == 201
+    # Fuera del equipo: no.
+    assert client.post(f"/routes/{r['RouteId']}/days", json={"WorkDate": MONDAY.isoformat(), "AssignedUserId": other["UserId"]}, headers=hdr).status_code == 403
+    # Dentro del equipo: día prestado, auditado con los dos trades.
+    resp = client.post(f"/routes/{r['RouteId']}/days", json={"WorkDate": MONDAY.isoformat(), "AssignedUserId": mine2["UserId"], "Origin": "board"}, headers=hdr)
+    assert resp.status_code == 201 and resp.json()["AssignedUserId"] == mine2["UserId"]
+    action, payload = _audit_actions(r["RouteId"])[-1]
+    assert action == "ROUTE_DAY_CREATE" and payload["prestado"] == {"de": mine["UserId"], "a": mine2["UserId"]}
+    row = next(x for x in _board(client)["days"] if x["routeDayId"] == resp.json()["RouteDayId"])
+    assert row["lent"] is True and row["userId"] == mine2["UserId"] and row["ownerUserId"] == mine["UserId"] and row["ownerName"]
+    # El dueño puede tener su propio día esa misma fecha (la clave es ruta + fecha + trade).
+    own = client.post(f"/routes/{r['RouteId']}/days", json={"WorkDate": MONDAY.isoformat(), "AssignedUserId": mine["UserId"]}, headers=hdr)
+    assert own.status_code == 201
+    assert next(x for x in _board(client)["days"] if x["routeDayId"] == own.json()["RouteDayId"])["lent"] is False
+    # Ruta de un trade ajeno al equipo: no se presta, ni siquiera a alguien del equipo.
+    foreign = _route(client, other["UserId"], pdvs=1)
+    assert client.post(f"/routes/{foreign['RouteId']}/days", json={"WorkDate": MONDAY.isoformat(), "AssignedUserId": mine["UserId"]}, headers=hdr).status_code == 403
     # Ruta sin asignar (comportamiento previo): el día va a nombre de un trade del equipo.
     free = client.post("/routes", json={"Name": f"BR_{_uid()}", "IsActive": True}, headers=hdr).json()
     assert client.post(f"/routes/{free['RouteId']}/days", json={"WorkDate": MONDAY.isoformat(), "AssignedUserId": other["UserId"]}, headers=hdr).status_code == 403
     assert client.post(f"/routes/{free['RouteId']}/days", json={"WorkDate": MONDAY.isoformat(), "AssignedUserId": mine["UserId"]}, headers=hdr).status_code == 201
+    # Un trade no presta sus propios días.
+    assert client.post(f"/routes/{r['RouteId']}/days", json={"WorkDate": (MONDAY + timedelta(days=1)).isoformat(), "AssignedUserId": mine2["UserId"]}, headers=_login(client, mine["Email"])).status_code == 403
 
 
 def test_borrar_dia_desde_tablero_audita(client):
@@ -343,22 +358,155 @@ def test_mover_dia_de_fecha(client):
     assert row["userId"] == a["UserId"] and row["workDate"] == wed.isoformat()
 
 
-def test_no_se_presta_un_dia_a_otro_trade(client):
-    """Hallazgo 3: un día suelto en manos de otro trade no se puede trabajar (403 al abrir el
-    PDV) ni cuenta en el KPI → se bloquea; solo se permite devolverlo al dueño de la ruta."""
-    team = _team(client)
-    a, b = team["mine"], team["other"]
-    r = _route(client, a["UserId"], pdvs=1)
-    d = _day(client, r["RouteId"], MONDAY)
-    resp = client.patch(f"/routes/days/{d['RouteDayId']}", json={"AssignedUserId": b["UserId"]})
-    assert resp.status_code == 400 and "reasigná toda la ruta" in resp.json()["detail"]
-    assert client.get(f"/routes/days/{d['RouteDayId']}").json()["AssignedUserId"] == a["UserId"]
-    # Un día que ya estaba a nombre de otro (activador / dato previo) sí vuelve al dueño.
+def _close_open_visits():
+    """Un usuario no puede abrir otra visita con una OPEN: se cierran por DB entre pasos."""
     db = _db()
-    db.query(RouteDayModel).filter(RouteDayModel.RouteDayId == d["RouteDayId"]).update({"AssignedUserId": b["UserId"]})
+    db.query(VisitModel).filter(VisitModel.Status.in_(["OPEN", "IN_PROGRESS"])).update({"Status": "CLOSED"}, synchronize_session=False)
     db.commit(); db.close()
-    resp = client.patch(f"/routes/days/{d['RouteDayId']}", json={"AssignedUserId": a["UserId"]})
-    assert resp.status_code == 200 and resp.json()["AssignedUserId"] == a["UserId"]
+
+
+def _lent_marks():
+    from app.services.route_lending import lent_day_owners
+    db = _db()
+    try:
+        return dict(lent_day_owners(db))
+    finally:
+        db.close()
+
+
+def test_prestar_un_dia_a_otro_trade_y_devolverlo(client):
+    team = _team(client)
+    mgr, a, b, other = team["mgr"], team["mine"], team["mine2"], team["other"]
+    hdr = _login(client, mgr["Email"])
+    r = _route(client, a["UserId"], pdvs=2)
+    d = _day(client, r["RouteId"], MONDAY)
+    did = d["RouteDayId"]
+    # Fuera de la jerarquía del que opera: ni el destino ni la ruta.
+    assert client.patch(f"/routes/days/{did}", json={"AssignedUserId": other["UserId"]}, headers=hdr).status_code == 403
+    foreign = _route(client, other["UserId"], pdvs=1)
+    fd = _day(client, foreign["RouteId"], MONDAY)
+    assert client.patch(f"/routes/days/{fd['RouteDayId']}", json={"AssignedUserId": a["UserId"]}, headers=hdr).status_code == 403
+    for who in (team["ejecutivo"], team["regional_out"]):  # roles que _assert_route_access deja pasar
+        assert client.patch(f"/routes/days/{did}", json={"AssignedUserId": b["UserId"]}, headers=_login(client, who["Email"])).status_code == 403
+    assert did not in _lent_marks()
+
+    # Préstamo dentro del equipo (y de paso cambia de fecha): queda marcado y auditado con ambos trades.
+    tue = MONDAY + timedelta(days=1)
+    resp = client.patch(f"/routes/days/{did}", json={"WorkDate": tue.isoformat(), "AssignedUserId": b["UserId"]}, headers=hdr)
+    assert resp.status_code == 200 and resp.json()["AssignedUserId"] == b["UserId"]
+    assert _lent_marks()[did] == a["UserId"]
+    action, payload = _audit_actions(r["RouteId"])[-1]
+    assert action == "ROUTE_DAY_MOVE"
+    assert payload["antes"] == {"WorkDate": MONDAY.isoformat(), "AssignedUserId": a["UserId"]}
+    assert payload["despues"] == {"WorkDate": tue.isoformat(), "AssignedUserId": b["UserId"]}
+    assert payload["prestado"] == {"duenoRuta": a["UserId"], "antes": False, "despues": True}
+    row = next(x for x in _board(client)["days"] if x["routeDayId"] == did)
+    assert row["lent"] is True and row["userId"] == b["UserId"] and row["ownerUserId"] == a["UserId"]
+    assert client.get(f"/routes/{r['RouteId']}").json()["AssignedUserId"] == a["UserId"]  # la ruta sigue siendo de A
+    # La marca no se toca por la API genérica de settings (impacta en el KPI 2).
+    assert client.put(f"/settings/routeday_lent:{did}", json={"Value": "1"}).status_code == 403
+    assert not any(x["Key"].startswith("routeday_lent:") for x in client.get("/settings").json())
+
+    # Devolverlo al dueño saca la marca.
+    resp = client.patch(f"/routes/days/{did}", json={"AssignedUserId": a["UserId"]}, headers=hdr)
+    assert resp.status_code == 200 and did not in _lent_marks()
+    payload = _audit_actions(r["RouteId"])[-1][1]
+    assert payload["prestado"] == {"duenoRuta": a["UserId"], "antes": True, "despues": False}
+    assert next(x for x in _board(client)["days"] if x["routeDayId"] == did)["lent"] is False
+
+
+def test_prestamo_se_limpia_al_borrar_el_dia_o_reasignar_la_ruta(client):
+    team = _team(client)
+    a, b, c = team["mine"], team["mine2"], team["other"]
+    r = _route(client, a["UserId"], pdvs=1)
+    d1 = _day(client, r["RouteId"], MONDAY)
+    d2 = _day(client, r["RouteId"], MONDAY + timedelta(days=1))
+    for d in (d1, d2):
+        assert client.patch(f"/routes/days/{d['RouteDayId']}", json={"AssignedUserId": b["UserId"]}).status_code == 200
+    assert {d1["RouteDayId"], d2["RouteDayId"]} <= set(_lent_marks())
+    assert client.delete(f"/routes/days/{d1['RouteDayId']}", params={"origin": "board"}).status_code == 204
+    assert d1["RouteDayId"] not in _lent_marks()
+    # "Toda la ruta de acá en adelante": los días futuros (también el prestado) pasan al nuevo dueño.
+    assert client.patch(f"/routes/{r['RouteId']}", json={"AssignedUserId": c["UserId"]}).status_code == 200
+    assert client.get(f"/routes/days/{d2['RouteDayId']}").json()["AssignedUserId"] == c["UserId"]
+    assert d2["RouteDayId"] not in _lent_marks()
+
+
+def test_el_trade_que_recibe_el_dia_lo_puede_trabajar(client):
+    """Flujo de campo de punta a punta para un día prestado HOY: lo ve en su ruta del día,
+    abre el PDV, hace check-in / visita atada al día, cambia el estado del día y ve los
+    formularios de la ruta. El dueño ya no lo tiene ese día (pero conserva la ruta)."""
+    from app.models.form import Form as FormModel
+    from app.models.route import RouteForm as RouteFormModel
+
+    team = _team(client)
+    a, b = team["mine"], team["mine2"]
+    ha, hb = _login(client, a["Email"]), _login(client, b["Email"])
+    r = _route(client, a["UserId"], pdvs=2)
+    db = _db()
+    form = FormModel(Name=f"F_{_uid()}", Version=1, IsActive=True)
+    db.add(form); db.flush()
+    db.add(RouteFormModel(RouteId=r["RouteId"], FormId=form.FormId, SortOrder=1))
+    db.commit(); form_id = form.FormId; db.close()
+    d = _day(client, r["RouteId"], TODAY)
+    did, p0, p1 = d["RouteDayId"], r["pdvIds"][0], r["pdvIds"][1]
+
+    def today_pdvs(user, hdr):
+        rows = client.get("/routes/day-detail", params={"date": TODAY.isoformat(), "user_id": user["UserId"]}, headers=hdr).json()
+        return {x["PdvId"] for x in rows if x["RouteDayId"] == did}
+
+    # Antes del préstamo: B no ve ni el día ni los PDVs.
+    assert today_pdvs(a, ha) == {p0, p1} and today_pdvs(b, hb) == set()
+    assert client.get(f"/pdvs/{p0}", headers=hb).status_code in (403, 404)
+    assert form_id not in {f["FormId"] for f in client.get("/routes/my-forms", headers=hb).json()}
+
+    assert client.patch(f"/routes/days/{did}", json={"AssignedUserId": b["UserId"]}).status_code == 200
+
+    # Después: el día es de B hoy; A ya no lo tiene (conserva la ruta y sus PDVs).
+    assert today_pdvs(b, hb) == {p0, p1} and today_pdvs(a, ha) == set()
+    assert did in {x["RouteDayId"] for x in client.get("/routes/all-days", params={"user_id": b["UserId"]}, headers=hb).json()}
+    assert did not in {x["RouteDayId"] for x in client.get("/routes/all-days", params={"user_id": a["UserId"]}, headers=ha).json()}
+    assert client.get(f"/pdvs/{p0}", headers=hb).status_code == 200
+    assert client.get(f"/pdvs/{p0}", headers=ha).status_code == 200
+    assert client.get(f"/routes/{r['RouteId']}", headers=ha).json()["AssignedUserId"] == a["UserId"]
+    assert [f["FormId"] for f in client.get(f"/routes/days/{did}/forms", headers=hb).json()] == [form_id]
+    assert form_id in {f["FormId"] for f in client.get("/routes/my-forms", headers=hb).json()}
+    # B arranca el día y registra una visita: queda atada al día prestado.
+    resp = client.patch(f"/routes/days/{did}", json={"Status": "IN_PROGRESS"}, headers=hb)
+    assert resp.status_code == 200 and resp.json()["Status"] == "IN_PROGRESS"
+    _close_open_visits()
+    v = client.post("/visits", json={"PdvId": p0, "UserId": b["UserId"], "RouteDayId": did, "Status": "OPEN"}, headers=hb)
+    assert v.status_code == 201 and v.json()["RouteDayId"] == did
+    statuses = {x["PdvId"]: x["ExecutionStatus"] for x in client.get(f"/routes/days/{did}/pdvs", headers=hb).json()}
+    assert statuses[p0] == "IN_PROGRESS"
+    assert client.patch(f"/routes/days/{did}/pdvs/{p0}", json={"ExecutionStatus": "DONE"}, headers=hb).status_code == 200
+    # Sin RouteDayId (celular con datos viejos): el servidor lo resuelve al día prestado.
+    _close_open_visits()
+    v2 = client.post("/visits", json={"PdvId": p1, "UserId": b["UserId"], "Status": "OPEN"}, headers=hb)
+    assert v2.status_code == 201 and v2.json()["RouteDayId"] == did
+    # El dueño no puede cargar visitas contra ese día: la suya queda sin día.
+    va = client.post("/visits", json={"PdvId": p1, "UserId": a["UserId"], "RouteDayId": did, "Status": "OPEN"}, headers=ha)
+    assert va.status_code == 201 and va.json()["RouteDayId"] is None
+    # Un tercero no puede cambiarle el estado al día.
+    assert client.patch(f"/routes/days/{did}", json={"Status": "COMPLETED"}, headers=_login(client, team["other"]["Email"])).status_code == 403
+    _close_open_visits()
+
+
+def test_dia_prestado_que_ya_paso_solo_deja_ver_lo_que_se_visito(client):
+    from app.services.route_lending import mark_lent
+
+    team = _team(client)
+    a, b = team["mine"], team["mine2"]
+    hb = _login(client, b["Email"])
+    r = _route(client, a["UserId"], pdvs=2)
+    past = _day(client, r["RouteId"], TODAY - timedelta(days=3))
+    db = _db()
+    db.query(RouteDayModel).filter(RouteDayModel.RouteDayId == past["RouteDayId"]).update({"AssignedUserId": b["UserId"]})
+    mark_lent(db, past["RouteDayId"], a["UserId"])
+    db.commit(); db.close()
+    _add_visit(past["RouteDayId"], r["pdvIds"][0], b["UserId"])
+    assert client.get(f"/pdvs/{r['pdvIds'][0]}", headers=hb).status_code == 200      # su historial
+    assert client.get(f"/pdvs/{r['pdvIds'][1]}", headers=hb).status_code in (403, 404)  # no lo visitó
 
 
 def test_mover_solo_status_no_audita_ni_cambia_nada_mas(client):
@@ -519,6 +667,7 @@ def test_rev4_sumar_pdv_a_un_dia_aplica_reglas_de_campana(client):
 def test_rev5_visita_con_routeday_viejo_no_ata_dia_futuro(client):
     """Celular con datos viejos: manda el RouteDayId de un día que el tablero ya movió.
     La visita se crea igual (no se pierde) pero no queda atada al día futuro."""
+    _close_open_visits()
     t = _team(client)["mine2"]
     h = _login(client, t["Email"])
     r = _route(client, t["UserId"], pdvs=2)
@@ -549,6 +698,7 @@ def test_rev5_visita_con_routeday_viejo_no_ata_dia_futuro(client):
 def test_rev5_visita_con_routeday_de_hoy_o_pasado_se_respeta(client):
     """Casos legítimos intactos: el día de hoy, y un día pasado (visita offline que
     sincroniza después)."""
+    _close_open_visits()
     t = _team(client)["mine2"]
     h = _login(client, t["Email"])
     r = _route(client, t["UserId"], pdvs=2)
@@ -827,3 +977,301 @@ def test_shift_respeta_jerarquia(client):
     assert db.query(RouteDayPdvModel).filter(RouteDayPdvModel.RouteDayId == r["days"][0]["RouteDayId"]).count() == 2
     assert json.loads(db.query(RouteModel).filter(RouteModel.RouteId == r["RouteId"]).one().FrequencyConfig)["day"] == 1
     db.close()
+
+
+# ---------------------------------------------------------------------------
+# Revisión del préstamo de días (19-11-2026): R1, R3, R4, R5, R6/R7, R9
+# ---------------------------------------------------------------------------
+
+def _lend(client, day_id, to_user_id, headers=None):
+    resp = client.patch(f"/routes/days/{day_id}", json={"AssignedUserId": to_user_id}, headers=headers or {})
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def _day_users(route_id, work_date=None):
+    db = _db()
+    q = db.query(RouteDayModel.RouteDayId, RouteDayModel.WorkDate, RouteDayModel.AssignedUserId).filter(RouteDayModel.RouteId == route_id)
+    if work_date is not None:
+        q = q.filter(RouteDayModel.WorkDate == work_date)
+    out = [tuple(x) for x in q.all()]
+    db.close()
+    return out
+
+
+def test_r1_la_marca_de_prestamo_no_se_puede_falsificar_por_settings(client):
+    from app.models.app_setting import AppSetting
+    from app.services.route_lending import is_reserved_setting_key
+
+    team = _team(client)
+    hdr = _login(client, team["mgr"]["Email"])
+    r = _route(client, team["mine"]["UserId"], pdvs=1)
+    did = _day(client, r["RouteId"], MONDAY)["RouteDayId"]
+    owner = str(team["mine"]["UserId"])
+    # `_` es comodín en LIKE y la collation de prod no distingue mayúsculas: todo eso está reservado.
+    for key in (f"routeday_lent:{did}", f"routeday-lent:{did}", f"ROUTEDAY_LENT:{did}", f"RouteDayXlent:{did}", "routeday_lent:"):
+        assert is_reserved_setting_key(key)
+        assert client.put(f"/settings/{key}", json={"Value": owner}, headers=hdr).status_code == 403, key
+        assert client.put(f"/settings/{key}", json={"Value": owner}).status_code == 403, key   # admin tampoco
+    assert did not in _lent_marks()
+    assert not is_reserved_setting_key("routeday_lentitud") and not is_reserved_setting_key("otra_clave")
+
+    # Aunque una fila parecida exista en la tabla (escrita por fuera), el lector no la toma.
+    db = _db()
+    for key in (f"routeday-lent:{did}", f"routedayXlent:{did}", f"routeday_lent:0{did}", f"routeday_lent:{did}abc", f"routeday_lent: {did}"):
+        db.add(AppSetting(Key=key, Value=owner))
+    db.commit(); db.close()
+    assert did not in _lent_marks()
+    listed = [x["Key"] for x in client.get("/settings").json()]
+    assert not any(is_reserved_setting_key(k) for k in listed)
+
+    # La marca real: no se lee ni se lista por la API de settings.
+    _lend(client, did, team["mine2"]["UserId"], hdr)
+    assert _lent_marks()[did] == team["mine"]["UserId"]
+    assert client.get(f"/settings/routeday_lent:{did}").status_code == 404
+    assert not any(is_reserved_setting_key(x["Key"]) for x in client.get("/settings").json())
+    db = _db()
+    db.query(AppSetting).filter(AppSetting.Key.like("routeday%lent:%"), AppSetting.Key != f"routeday_lent:{did}").delete(synchronize_session=False)
+    db.commit(); db.close()
+
+
+def test_r3_el_dueno_con_el_celular_viejo_no_quema_el_dia_prestado(client):
+    _close_open_visits()
+    team = _team(client)
+    a, b = team["mine"], team["mine2"]
+    ha, hb, hm = _login(client, a["Email"]), _login(client, b["Email"]), _login(client, team["mgr"]["Email"])
+    r = _route(client, a["UserId"], pdvs=2)
+    did = _day(client, r["RouteId"], TODAY)["RouteDayId"]
+    p0, p1 = r["pdvIds"]
+    _lend(client, did, b["UserId"])
+
+    # El dueño ya no puede cambiar el estado del día ni el avance de sus PDVs…
+    assert client.patch(f"/routes/days/{did}", json={"Status": "DONE"}, headers=ha).status_code == 403
+    assert client.patch(f"/routes/days/{did}/pdvs/{p0}", json={"ExecutionStatus": "DONE"}, headers=ha).status_code == 403
+    # …ni alguien de otro equipo.
+    assert client.patch(f"/routes/days/{did}/pdvs/{p0}", json={"ExecutionStatus": "DONE"}, headers=_login(client, team["outsider"]["Email"])).status_code == 403
+
+    # Su visita se guarda igual (nunca se rechaza un dato de campo), sin tocar el día, y la app se entera.
+    resp = client.post("/visits", json={"PdvId": p0, "UserId": a["UserId"], "RouteDayId": did, "Status": "OPEN"}, headers=ha)
+    assert resp.status_code in (200, 201), resp.text
+    assert resp.json()["RouteDayReassigned"] is True and resp.json()["RouteDayId"] is None
+    db = _db()
+    assert {x.ExecutionStatus for x in db.query(RouteDayPdvModel).filter(RouteDayPdvModel.RouteDayId == did)} == {"PENDING"}
+    assert db.query(RouteDayModel).get(did).Status == "PLANNED"
+    db.close()
+    # El día sigue intacto: se puede devolver / volver a prestar.
+    _lend(client, did, a["UserId"]); _lend(client, did, b["UserId"])
+
+    # El que lo recibió lo trabaja normal; su responsable también puede.
+    resp = client.post("/visits", json={"PdvId": p1, "UserId": b["UserId"], "RouteDayId": did, "Status": "OPEN"}, headers=hb)
+    assert resp.status_code in (200, 201) and resp.json()["RouteDayReassigned"] is False and resp.json()["RouteDayId"] == did
+    assert client.patch(f"/routes/days/{did}/pdvs/{p1}", json={"ExecutionStatus": "DONE"}, headers=hb).status_code == 200
+    assert client.patch(f"/routes/days/{did}", json={"Status": "IN_PROGRESS"}, headers=hb).status_code == 200
+    assert client.patch(f"/routes/days/{did}/pdvs/{p0}", json={"ExecutionStatus": "PENDING"}, headers=hm).status_code == 200
+    _close_open_visits()
+
+    # Día propio (no prestado): el trade lo sigue manejando como siempre.
+    own = _day(client, _route(client, a["UserId"], pdvs=1)["RouteId"], TODAY)["RouteDayId"]
+    assert client.patch(f"/routes/days/{own}", json={"Status": "IN_PROGRESS"}, headers=ha).status_code == 200
+
+
+def test_r4_reasignar_no_deja_dos_dias_del_mismo_trade_en_la_misma_fecha(client):
+    team = _team(client)
+    a, b = team["mine"], team["mine2"]
+    tue = MONDAY + timedelta(days=1)
+
+    def setup():
+        r = _route(client, a["UserId"], pdvs=2)
+        lent = _day(client, r["RouteId"], MONDAY)["RouteDayId"]
+        _lend(client, lent, b["UserId"])
+        own = _day(client, r["RouteId"], MONDAY)["RouteDayId"]       # el dueño se arma su propio día esa fecha
+        other = _day(client, r["RouteId"], tue)["RouteDayId"]
+        return r, lent, own, other
+
+    # 1) PATCH /routes/{id}: toda la ruta pasa a B, que ya tenía el día prestado.
+    r, lent, own, other = setup()
+    assert client.patch(f"/routes/{r['RouteId']}", json={"AssignedUserId": b["UserId"]}).status_code == 200
+    days = _day_users(r["RouteId"])
+    assert sorted((d[1], d[2]) for d in days) == [(MONDAY, b["UserId"]), (tue, b["UserId"])]
+    assert lent not in _lent_marks() and own not in _lent_marks()
+
+    # 2) Igual, pero el día prestado ya tiene avance: se conserva ese y se borra el vacío.
+    r, lent, own, other = setup()
+    db = _db()
+    db.query(RouteDayPdvModel).filter(RouteDayPdvModel.RouteDayId == lent).update({"ExecutionStatus": "DONE"}, synchronize_session=False)
+    db.commit(); db.close()
+    assert client.patch(f"/routes/{r['RouteId']}", json={"AssignedUserId": b["UserId"]}).status_code == 200
+    assert {d[0] for d in _day_users(r["RouteId"], MONDAY)} == {lent}
+
+    # 3) Traspaso de cartera completa de A a B.
+    r, lent, own, other = setup()
+    resp = client.post("/routes/transfer-portfolio", json={"from_user_id": a["UserId"], "to_user_id": b["UserId"], "dry_run": False})
+    assert resp.status_code == 200, resp.text
+    days = _day_users(r["RouteId"])
+    assert sorted((d[1], d[2]) for d in days) == [(MONDAY, b["UserId"]), (tue, b["UserId"])]
+    assert not (_lent_marks().keys() & {d[0] for d in days})
+    # vuelve todo a A para no dejar al resto del módulo sin rutas de `mine`
+    assert client.post("/routes/transfer-portfolio", json={"from_user_id": b["UserId"], "to_user_id": a["UserId"], "dry_run": False}).status_code == 200
+
+
+def test_r4_integrity_error_al_guardar_dias_es_409():
+    from fastapi import HTTPException
+    from sqlalchemy.exc import IntegrityError
+    from app.routers.routes import _commit_days
+
+    class _Db:
+        rolled = False
+        def commit(self):
+            raise IntegrityError("insert", {}, Exception("UNIQUE ux_routeday_route_workdate_user"))
+        def rollback(self):
+            self.rolled = True
+
+    fake = _Db()
+    with pytest.raises(HTTPException) as exc:
+        _commit_days(fake)
+    assert exc.value.status_code == 409 and fake.rolled
+
+
+def test_r5_ciclo_de_vida_de_la_marca(client):
+    team = _team(client)
+    mgr, a, b = team["mgr"], team["mine"], team["mine2"]
+    hdr = _login(client, mgr["Email"])
+
+    # (c) mover SOLO de fecha un día que quedó a nombre de otro por un traspaso viejo no lo marca.
+    r = _route(client, a["UserId"], pdvs=1)
+    old = _other_users_day(r["RouteId"], MONDAY, b["UserId"])
+    wed = MONDAY + timedelta(days=2)
+    assert client.patch(f"/routes/days/{old}", json={"WorkDate": wed.isoformat()}, headers=hdr).status_code == 200
+    assert old not in _lent_marks()
+    # …y mover de fecha uno prestado conserva la marca.
+    did = _day(client, r["RouteId"], MONDAY)["RouteDayId"]
+    _lend(client, did, b["UserId"], hdr)
+    thu = MONDAY + timedelta(days=3)
+    assert client.patch(f"/routes/days/{did}", json={"WorkDate": thu.isoformat()}, headers=hdr).status_code == 200
+    assert _lent_marks()[did] == a["UserId"]
+
+    # (d) no se crea un día prestado en una fecha que ya pasó.
+    past = TODAY - timedelta(days=3)
+    assert client.post(f"/routes/{r['RouteId']}/days", json={"WorkDate": past.isoformat(), "AssignedUserId": b["UserId"]}).status_code == 400
+    assert client.patch(f"/routes/days/{did}", json={"WorkDate": past.isoformat()}).status_code == 400
+
+    # (e) borrar la ruta limpia sus marcas.
+    assert client.delete(f"/routes/{r['RouteId']}").status_code == 204
+    assert did not in _lent_marks()
+
+    # (f) marcas de días que ya no existen se podan al escribir la próxima.
+    from app.models.app_setting import AppSetting
+    db = _db()
+    db.add(AppSetting(Key="routeday_lent:987654321", Value="1")); db.commit(); db.close()
+    assert 987654321 in _lent_marks()
+    r2 = _route(client, a["UserId"], pdvs=1)
+    d2 = _day(client, r2["RouteId"], MONDAY)["RouteDayId"]
+    _lend(client, d2, b["UserId"], hdr)
+    assert 987654321 not in _lent_marks() and d2 in _lent_marks()
+
+    # (b) se desactiva el trade que TENÍA días prestados: los futuros vuelven al dueño.
+    tmp = _user(client, "vendedor", manager_id=mgr["UserId"])
+    d3 = _day(client, r2["RouteId"], MONDAY + timedelta(days=1))["RouteDayId"]
+    d4 = _day(client, r2["RouteId"], MONDAY + timedelta(days=2))["RouteDayId"]
+    _lend(client, d3, tmp["UserId"], hdr)
+    _lend(client, d4, tmp["UserId"], hdr)
+    own_same_date = _day(client, r2["RouteId"], MONDAY + timedelta(days=2))["RouteDayId"]
+    assert client.patch(f"/users/{tmp['UserId']}", json={"IsActive": False}).status_code == 200
+    users = {d[0]: d[2] for d in _day_users(r2["RouteId"])}
+    assert users[d3] == a["UserId"] and d3 not in _lent_marks()
+    assert d4 not in users and users[own_same_date] == a["UserId"]      # el dueño ya tenía su día: el prestado sobra
+    assert users[d2] == b["UserId"] and d2 in _lent_marks()             # los de otros trades no se tocan
+
+    # (a) se BORRA un usuario con días prestados: los futuros vuelven al dueño, no al manager.
+    tmp2 = _user(client, "vendedor", manager_id=mgr["UserId"])
+    d5 = _day(client, r2["RouteId"], MONDAY + timedelta(days=3))["RouteDayId"]
+    _lend(client, d5, tmp2["UserId"], hdr)
+    assert client.delete(f"/users/{tmp2['UserId']}").status_code == 204
+    users = {d[0]: d[2] for d in _day_users(r2["RouteId"])}
+    assert users[d5] == a["UserId"] and d5 not in _lent_marks()
+    assert client.delete(f"/users/{tmp['UserId']}").status_code == 204
+
+
+def test_r9_prestamo_entre_equipos_en_el_tablero(client):
+    team = _team(client)
+    a, other, mgr = team["mine"], team["other"], team["mgr"]
+    r = _route(client, a["UserId"], pdvs=1)
+    did = _day(client, r["RouteId"], MONDAY)["RouteDayId"]
+    _lend(client, did, other["UserId"])            # admin presta a un trade de otro equipo
+
+    # El responsable del DUEÑO lo sigue viendo, en la fila del dueño, solo lectura y sin el nombre del otro.
+    board = _board(client, _login(client, mgr["Email"]))
+    row = next(x for x in board["days"] if x["routeDayId"] == did)
+    assert row["lent"] is True and row["lentOut"] is True and row["locked"] is True
+    assert row["rowUserId"] == a["UserId"] and row["userId"] == other["UserId"] and row["userName"] == "otro equipo"
+    assert other["UserId"] not in {u["userId"] for u in board["reps"]}
+
+    # Quien solo ve al que lo recibió: el día está en su fila y el dueño es "otro equipo".
+    solo = _user(client, "territory_manager")
+    assert client.patch(f"/users/{other['UserId']}", json={"ManagerUserId": solo["UserId"]}).status_code == 200
+    try:
+        board = _board(client, _login(client, solo["Email"]))
+        row = next(x for x in board["days"] if x["routeDayId"] == did)
+        assert row["lentOut"] is False and row["rowUserId"] == other["UserId"]
+        assert row["ownerUserId"] == a["UserId"] and row["ownerName"] == "otro equipo"
+        detail = client.get(f"/routes/days/{did}/detail", headers=_login(client, solo["Email"]))
+        if detail.status_code == 200:
+            assert detail.json()["ownerName"] == "otro equipo"
+    finally:
+        client.patch(f"/users/{other['UserId']}", json={"ManagerUserId": None})
+        client.delete(f"/users/{solo['UserId']}")
+    # Admin ve los nombres reales.
+    row = next(x for x in _board(client)["days"] if x["routeDayId"] == did)
+    assert row["ownerName"] == a["DisplayName"] and row["userName"] == other["DisplayName"] and row["lentOut"] is False
+
+
+def test_r6_r7_resumenes_y_listas_coinciden_con_lo_que_paga(client):
+    team = _team(client)
+    a, mgr = team["mine"], team["mgr"]
+    nuevo = _user(client, "vendedor", manager_id=mgr["UserId"])     # sin ninguna ruta foco propia
+    r = _route(client, a["UserId"], pdvs=2)
+    tomorrow = TODAY + timedelta(days=1)
+    d_today = _day(client, r["RouteId"], TODAY)["RouteDayId"]
+    d_next = _day(client, r["RouteId"], tomorrow)["RouteDayId"]
+    y, m = TODAY.year, TODAY.month
+
+    def summary(uid=None):
+        params = {"year": y, "month": m, **({"user_id": uid} if uid else {})}
+        resp = client.get("/kpi/route-summary", params=params)
+        assert resp.status_code == 200, resp.text
+        return [x for x in resp.json() if x["routeId"] == r["RouteId"]]
+
+    before = summary()
+    assert len(before) == 1 and before[0]["userId"] == a["UserId"] and before[0]["lent"] is False and before[0]["planned"] == 2
+    _lend(client, d_today, nuevo["UserId"])
+    rows = {x["userId"]: x for x in summary()}
+    assert set(rows) == {a["UserId"], nuevo["UserId"]}
+    assert rows[nuevo["UserId"]]["lent"] is True and rows[nuevo["UserId"]]["planned"] == 2 and rows[nuevo["UserId"]]["pdvs"] == 2
+    assert rows[nuevo["UserId"]]["ownerName"] == a["DisplayName"]
+    assert rows[a["UserId"]]["lent"] is False
+    if tomorrow.month == m:
+        assert rows[a["UserId"]]["planned"] == 2        # le queda su día de mañana
+    assert [x["userId"] for x in summary(nuevo["UserId"])] == [nuevo["UserId"]]
+
+    # El que recibió el día aparece en la lista del equipo aunque no tenga ruta foco.
+    from app.routers.kpi import _KPI_VARIABLE_CACHE, _lent_holders
+    _KPI_VARIABLE_CACHE.clear()
+    db = _db()
+    assert nuevo["UserId"] in _lent_holders(db, y, m)
+    db.close()
+    team_rows = client.get("/kpi/variable", params={"year": y, "month": m}, headers=_login(client, mgr["Email"]))
+    assert team_rows.status_code == 200, team_rows.text
+    body = team_rows.json()
+    listed = {x["userId"] for x in (body if isinstance(body, list) else body.get("users", body.get("rows", [])))}
+    assert nuevo["UserId"] in listed
+
+    # nextDay del dueño saltea el día prestado.
+    mine = next(x for x in client.get("/routes/my-routes-detail", params={"user_id": a["UserId"]}).json() if x["RouteId"] == r["RouteId"])
+    assert mine["nextDay"] == tomorrow.isoformat()
+    _lend(client, d_today, a["UserId"])
+    mine = next(x for x in client.get("/routes/my-routes-detail", params={"user_id": a["UserId"]}).json() if x["RouteId"] == r["RouteId"])
+    assert mine["nextDay"] == TODAY.isoformat()
+    assert len(summary()) == 1
+    client.delete(f"/routes/{r['RouteId']}")
+    client.delete(f"/users/{nuevo['UserId']}")
+    _ = d_next

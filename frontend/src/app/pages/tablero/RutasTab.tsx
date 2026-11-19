@@ -236,14 +236,14 @@ export function RutasTab({ year, month, userId, managerId, vendors, onSelectUser
                     </td>
                   </tr>
                   {g.rows.map((r) => (
-                    <RouteRow key={r.routeId} row={r} />
+                    <RouteRow key={`${r.routeId}-${r.userId}-${r.lent ? "p" : "o"}`} row={r} />
                   ))}
                 </tbody>
               ))
             ) : (
               <tbody>
                 {sortedRows.map((r) => (
-                  <RouteRow key={r.routeId} row={r} />
+                  <RouteRow key={`${r.routeId}-${r.userId}-${r.lent ? "p" : "o"}`} row={r} />
                 ))}
               </tbody>
             )}
@@ -272,7 +272,14 @@ export function RutasTab({ year, month, userId, managerId, vendors, onSelectUser
 function RouteRow({ row }: { row: RouteSummaryRow }) {
   return (
     <tr className="border-b border-border last:border-0">
-      <td className="py-2.5 font-medium text-foreground">{row.name}</td>
+      <td className="py-2.5 font-medium text-foreground">
+        {row.name}
+        {row.lent && (
+          <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800" title={row.ownerName ? `Días prestados de la ruta de ${row.ownerName}` : "Días prestados"}>
+            prestada
+          </span>
+        )}
+      </td>
       <td className="py-2.5 text-center">{row.pdvs}</td>
       <td className="py-2.5 text-center">{row.planned}</td>
       <td className="py-2.5 text-center">{row.visited}</td>

@@ -96,12 +96,20 @@ def visible_user_ids(db: Session, current_user: UserModel) -> set[int] | None:
     return get_visible_user_ids(db, current_user, role)
 
 
+LENT_HISTORY_DAYS = 90
+"""Ventana hacia atrás en la que el trade que trabajó un día prestado sigue viendo los PDVs
+que visitó ese día (alcanza para el mes en curso y el cierre del anterior)."""
+
+
 def visible_pdv_ids(db: Session, current_user: UserModel) -> set[int] | None:
     """PdvIds que current_user puede ver según la jerarquía.
 
     - admin → None (sin filtro: ve todos los PDVs).
     - resto → PDVs cuyo AssignedUserId está en el sub-árbol visible, MÁS los
-      PDVs que están en alguna ruta asignada a un usuario del sub-árbol.
+      PDVs que están en alguna ruta asignada a un usuario del sub-árbol, MÁS los de
+      días de ruta que un usuario visible tiene a su nombre sin ser el dueño de la
+      ruta (día PRESTADO desde el tablero): de hoy en adelante, para poder trabajarlo;
+      y los ya pasados solo donde ese usuario cargó visitas (su propio historial).
 
     Los PDVs huérfanos (sin trade asignado y sin ruta de un usuario visible)
     NO los ve un manager: quedan solo para admins. Esta es la lógica unificada
@@ -129,4 +137,54 @@ def visible_pdv_ids(db: Session, current_user: UserModel) -> set[int] | None:
     )
     for row in route_rows:
         ids.add(row[0])
+
+    # Días de HOY EN ADELANTE a nombre de un usuario visible en rutas vigentes de OTRO dueño
+    # (prestados desde el tablero; también el día que abre un activador con start-today).
+    # Los días propios ya entran por la ruta, así que esto suele devolver 0 filas.
+    from datetime import timedelta
+    from .models.route import RouteDay as RouteDayModel, RouteDayPdv as RouteDayPdvModel, today_ar
+    from sqlalchemy import or_
+
+    today = today_ar()
+    other_owner = or_(RouteModel.AssignedUserId.is_(None), RouteModel.AssignedUserId != RouteDayModel.AssignedUserId)
+    for row in (
+        db.query(RouteDayPdvModel.PdvId)
+        .join(RouteDayModel, RouteDayModel.RouteDayId == RouteDayPdvModel.RouteDayId)
+        .join(RouteModel, RouteModel.RouteId == RouteDayModel.RouteId)
+        .filter(RouteDayModel.WorkDate >= today, RouteDayModel.AssignedUserId.in_(visible_users), other_owner, route_is_live())
+        .all()
+    ):
+        ids.add(row[0])
+
+    # Días PRESTADOS que ya pasaron (últimos LENT_HISTORY_DAYS): quien los trabajó sigue
+    # viendo los PDVs donde cargó visitas. Sin marcas de préstamo no se consulta nada; con
+    # marcas, se buscan por (fecha, trade) —índice— y la marca se cruza en memoria, así el
+    # IN de visitas queda acotado a los días prestados de estos usuarios.
+    from .services.route_lending import lent_day_owners
+
+    marks = lent_day_owners(db)
+    if marks:
+        past_lent = [
+            rd_id for (rd_id,) in
+            db.query(RouteDayModel.RouteDayId)
+            .join(RouteModel, RouteModel.RouteId == RouteDayModel.RouteId)
+            .filter(
+                RouteDayModel.WorkDate < today, RouteDayModel.WorkDate >= today - timedelta(days=LENT_HISTORY_DAYS),
+                RouteDayModel.AssignedUserId.in_(visible_users), other_owner,
+            )
+            .all()
+            if rd_id in marks
+        ]
+        if past_lent:
+            from .models.visit import Visit as VisitModel
+
+            for i in range(0, len(past_lent), 900):
+                for row in (
+                    db.query(VisitModel.PdvId)
+                    .join(RouteDayModel, RouteDayModel.RouteDayId == VisitModel.RouteDayId)
+                    .filter(VisitModel.RouteDayId.in_(past_lent[i:i + 900]), VisitModel.UserId == RouteDayModel.AssignedUserId)
+                    .distinct()
+                    .all()
+                ):
+                    ids.add(row[0])
     return ids

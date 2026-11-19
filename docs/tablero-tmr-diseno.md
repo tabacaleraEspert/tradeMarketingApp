@@ -51,6 +51,29 @@ Lógica **binaria**: cada KPI suma su peso solo si alcanza la meta. Variable = �
 - **Corte temporal** *(P6, 03-08)*: las visitas cuentan **hasta el día de cierre del mes** (fecha de la visita); no existe concepto de "visita tardía". Al cierre se genera el snapshot (§5.2); como respaldo técnico, cualquier dato que se sincronice después del cierre no modifica el mes ya congelado.
 - **Corrección 11-08 (hallazgo de producción):** "acción ejecutada" (KPIs 2/3/4/5) ya no exige `VisitAction.Status='DONE'` a secas — la app mobile crea las acciones ad-hoc del vendedor ("Acciones realizadas") sin `Status` explícito, quedaban en el default `PENDING` del modelo y nada las pasaba a `DONE` (2 filas `DONE` contra 3.731 `PENDING` en toda la historia). Criterio nuevo: `(MandatoryActivityId IS NULL AND Status != 'BACKLOG') OR Status = 'DONE'` — una acción ad-hoc (no ligada a un TODO de plantilla) cuenta salvo que esté en `BACKLOG` (pospuesta); una de plantilla solo cuenta si llegó a `DONE`. Desde esta fecha, `POST /visits/{id}/actions` además crea las acciones ad-hoc con `Status='DONE'` explícito.
 
+### 3.1 Días prestados (decisión de Davor, 19-11-2026)
+
+Desde el tablero de control de rutas (`/admin/routes`) se puede **prestar un día** de una ruta a otro trade ("Solo este día" con cambio de trade, o "Agregar ruta" de otro trade). La ruta sigue siendo de su dueño; ese día lo ve y lo trabaja el que lo recibe. **El día prestado cuenta para quien lo hace, en los 5 KPIs.**
+
+Solo es préstamo el día **marcado** por el tablero (marca `routeday_lent:<RouteDayId>` en `AppSetting`, escrita únicamente por `services/route_lending.py`; no se puede crear ni leer por `/settings`), y mientras el día siga a nombre de alguien que no es el dueño, en una ruta foco vigente que no sea de campaña. Un día que quedó a nombre de otro por un traspaso viejo, o que abrió un activador, **no** es préstamo y no cambia nada.
+
+| | El que recibe el día (B) | El dueño de la ruta (A) |
+|---|---|---|
+| Universo del mes (KPIs 1, 3, 4, 5) | Suma los PDVs activos planificados en los días que le prestaron ese mes | Pierde un PDV **solo si** todos los días del mes en que ese PDV está planificado en esa ruta están prestados (y no lo tiene en otra ruta foco propia). Si le queda al menos un día propio con ese PDV, lo conserva |
+| KPI 2 (efectividad) | El día prestado entra en sus planificados; su visita efectiva de ese día suma | El día prestado sale de sus planificados |
+| Visitas | Cuentan las suyas, como en cualquier PDV propio | Cuentan solo las suyas |
+
+Consecuencias que conviene saber:
+
+- **Sin marcas no cambia nada**: los 5 KPIs y la variable son idénticos al motor anterior (test diferencial `tests/test_kpi_lending.py`).
+- Una visita nunca se acredita a dos personas: siempre es de quien la hizo (`Visit.UserId`). Un PDV sí puede estar en dos universos el mismo mes (el dueño conserva un día y prestó otro): cada uno responde por él con sus propias visitas.
+- El que recibe el día se hace cargo de esos PDVs en **todos** los KPIs del mes: si no los visita, le bajan cobertura, POP, promos y sueltos igual que un PDV propio sin visitar.
+- El universo se mueve **por mes**, según la fecha del día prestado. Un día prestado en diciembre no toca noviembre.
+- **Mes en curso**: se calcula en vivo, así que un préstamo (o su devolución) se refleja apenas se hace (hasta 90 s por el cache de `/kpi/variable`). **Meses cerrados**: el `KpiMonthlySnapshot` no se recalcula; no se puede prestar ni mover un día a una fecha pasada.
+- Devolver el día al dueño, borrar el día o la ruta, reasignar la ruta entera, o dar de baja / desactivar / traspasar al que lo tenía, saca la marca (los días futuros vuelven al dueño).
+- Un trade sin ruta foco propia que recibió días prestados aparece igual en `/kpi/variable` y entra en el cierre de mes.
+- Vistas: `/kpi/route-summary` y la pestaña Rutas del tablero muestran una fila aparte "prestada" para el que hizo los días; en la fila del dueño esos días no figuran como planificados.
+
 ---
 
 ## 4. Rúbrica de scoring de ejecución (configurable)

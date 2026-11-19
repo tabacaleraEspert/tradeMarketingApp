@@ -197,6 +197,14 @@ export function CheckIn() {
           Status: "OPEN",
         });
         visitId = visit.VisitId;
+        if ((visit as { RouteDayReassigned?: boolean }).RouteDayReassigned) {
+          // El tablero pasó ese día de ruta a otro trade: la visita se guardó, pero fuera del
+          // día. Se descarta la ruta del día cacheada para que Inicio la vuelva a pedir.
+          try {
+            Object.keys(localStorage).filter((k) => k.includes("route_day_")).forEach((k) => localStorage.removeItem(k));
+          } catch { /* sin storage */ }
+          toast.warning("Tu ruta de hoy cambió: este PDV ya no está en tu día. La visita se guardó igual.", { duration: 8000 });
+        }
         toast.success("Check-in registrado correctamente");
       } else {
         // Offline O PDV creado offline pendiente de sync: encolar y dejar que
