@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 
 from ...models import User
 from . import prompt, turnlog
-from .provider import ChatProvider, Message, Usage
+from .provider import ChatProvider, Message, Round, Usage
 from .tools import ToolCtx, ToolRegistry
 
 log = logging.getLogger(__name__)
@@ -142,6 +142,7 @@ def ask(
             Message("user", question),
         ]
         out_of_time = False
+        stream_round = getattr(provider, "stream_round", None)
 
         # ── Vueltas de herramientas (sin streaming) ──────────────────────────
         while rounds < opts.max_rounds - 1 and not out_of_time:
@@ -149,19 +150,40 @@ def ask(
             if remaining <= 1:
                 error = "timeout"
                 break
+            rnd = None
+            streamed = ""
             try:
-                rnd = provider.complete(messages, tools, opts.max_tokens_round, remaining)
+                if stream_round is not None:
+                    # El texto sale a medida que el modelo lo escribe: la mayoría
+                    # de los turnos se responden en una de estas vueltas.
+                    for item in stream_round(messages, tools, opts.max_tokens_round, remaining):
+                        if isinstance(item, Round):
+                            rnd = item
+                        elif item:
+                            streamed += item
+                            yield {"type": "text", "delta": item}
+                else:
+                    rnd = provider.complete(messages, tools, opts.max_tokens_round, remaining)
+                if rnd is None:
+                    raise RuntimeError("la vuelta terminó sin resultado")
             except Exception as e:
+                if streamed:  # lo ya mostrado quedó a medias: se borra y responde el cierre
+                    yield {"type": "reset"}
+                    rounds += 1  # se pagó aunque no haya llegado su `usage` (viene al final del stream)
                 error = "timeout" if _is_timeout(e) else f"proveedor: {type(e).__name__}: {e}"
                 log.warning("assistant: falló la vuelta %s del turno %s: %s", rounds + 1, turn_id, error)
                 break
             rounds += 1
             usage += rnd.usage
             if not rnd.calls:
-                final_text = rnd.text or ""
-                if final_text:
+                final_text = rnd.text or streamed
+                if final_text and not streamed:
                     yield {"type": "text", "delta": final_text}
                 break
+            if streamed:
+                # Texto previo a un pedido de herramientas ("voy a revisar…"): no
+                # es la respuesta. Se le avisa al front que lo descarte.
+                yield {"type": "reset"}
             messages.append(Message("assistant", rnd.text, tool_calls=rnd.calls))
             for i, call in enumerate(rnd.calls):
                 if elapsed() > opts.no_tools_after_s:

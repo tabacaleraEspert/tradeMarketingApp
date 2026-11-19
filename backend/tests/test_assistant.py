@@ -112,6 +112,25 @@ class Scripted:
         yield Usage(100, 20, 50)
 
 
+class Streaming(Scripted):
+    """Como `Scripted`, pero con `stream_round`: cada vuelta emite su texto en
+    dos pedazos antes del `Round` (o corta con una excepción a mitad de camino)."""
+
+    def __init__(self, rounds=(), closing="Respuesta final.", fail_after_text=None):
+        super().__init__(rounds, closing)
+        self.fail_after_text = fail_after_text
+
+    def stream_round(self, messages, tools, max_tokens, timeout):
+        rnd = self.complete(messages, tools, max_tokens, timeout)
+        text = rnd.text or ""
+        if text:
+            yield text[: len(text) // 2]
+            if self.fail_after_text is not None:
+                raise self.fail_after_text
+            yield text[len(text) // 2:]
+        yield rnd
+
+
 def _call(i, name="eco", args='{"x": 1}'):
     return Round(None, (ToolCall(f"c{i}", name, args),), Usage(100, 5, 70))
 
@@ -595,11 +614,19 @@ def test_herramientas_de_inteligencia_coinciden_con_el_overview(db, world):
 
     prods = json.loads(_run(db, a, "get_productos"))
     names = [f[0] for f in prods["productosEspert"]["filas"]]
-    assert world["own"].Name in names and prods["pdvsCensados"] == ov["resumen"]["censados"]
+    assert world["own"].Name in names and prods["cobertura"]["pdvsCensados"] == ov["resumen"]["censados"]
 
     cob = json.loads(_run(db, a, "get_cobertura_datos"))
     assert cob["pdvsSinCensar"] == ov["resumen"]["pdvsActivos"] - ov["resumen"]["censados"]
-    assert cob["visitasTotales"] >= 2 and cob["ultimaVisitaUtc"]
+    assert cob["visitasTotalesIncluyendoPdvsInactivos"] >= 2
+    assert len(cob["ultimaVisita"]) == 16 and cob["ultimaVisita"][2] == "/"  # dd/mm/aaaa hh:mm (hora AR)
+    # Las herramientas de censo traen la cobertura esencial: no hace falta una vuelta aparte.
+    esperado = {"pdvsActivos": ov["resumen"]["pdvsActivos"], "pdvsCensados": ov["resumen"]["censados"]}
+    for tool, args in (("get_resumen_inteligencia", {}), ("get_zonas", {}), ("get_trades", {}),
+                       ("get_productos", {}), ("get_oportunidades", {})):
+        bloque = json.loads(_run(db, a, tool, **args))["cobertura"]
+        assert {k: bloque[k] for k in esperado} == esperado, tool
+        assert bloque["pdvsSinCensar"] == cob["pdvsSinCensar"] and "calculadoEl" in bloque
 
 
 def test_oportunidades_resumen_y_detalle(db, world):
@@ -735,6 +762,32 @@ def test_router_sin_key_deshabilitado(client, monkeypatch):
     assert r.status_code == 503 and "OPENAI_API_KEY" in r.json()["detail"]
 
 
+def test_streaming_la_respuesta_de_una_vuelta_sale_por_partes(db):
+    u = _fresh_user(db)
+    prov = Streaming([_call(1), Round("Son 12 PDVs en total.", (), Usage(100, 9, 0))])
+    ev = _ask(db, u, prov)
+    assert [e["type"] for e in ev] == ["tool", "text", "text", "end"]
+    assert "".join(e["delta"] for e in ev if e["type"] == "text") == ev[-1]["text"] == "Son 12 PDVs en total."
+    assert prov.closing_requests == []  # respondió en la vuelta: no hay cierre
+
+
+def test_streaming_texto_previo_a_una_herramienta_se_descarta(db):
+    u = _fresh_user(db)
+    previa = Round("Voy a revisar eso.", (ToolCall("c1", "eco", '{"x": 1}'),), Usage(100, 5, 0))
+    ev = _ask(db, u, Streaming([previa, Round("Son 12.", (), Usage(100, 3, 0))]))
+    assert [e["type"] for e in ev] == ["text", "text", "reset", "tool", "text", "text", "end"]
+    assert ev[-1]["text"] == "Son 12."
+
+
+def test_streaming_que_se_corta_a_mitad_borra_y_responde_el_cierre(db):
+    u = _fresh_user(db)
+    prov = Streaming([Round("Respuesta a medias", (), Usage(100, 5, 0))], closing="Cierre completo.",
+                     fail_after_text=RuntimeError("se cortó"))
+    ev = _ask(db, u, prov)
+    assert [e["type"] for e in ev] == ["text", "reset", "text", "text", "end"]
+    assert ev[-1]["text"] == "Cierre completo."
+
+
 def test_router_ask_emite_sse_y_audita(client, monkeypatch, admin_user, db):
     p = Scripted([
         Round(None, (ToolCall("c1", "get_cobertura_datos", "{}"),), Usage(100, 5, 0)),
@@ -788,6 +841,49 @@ def test_un_turno_del_asistente_no_envenena_el_cache_del_censo(client, monkeypat
     assert client.get("/intelligence/map").status_code == 200
     opp = client.get("/intelligence/opportunities", params={"page_size": 5000}).json()
     assert any(o["pdvId"] == world["pdvs"][1].PdvId and o["pdv"] for o in opp["items"])
+
+
+def test_el_cache_compartido_de_inteligencia_llega_al_disco_y_otro_worker_lo_lee(client, world):
+    """Si el censo o un derivado dejaran de ser serializables, el caché se
+    degradaría en silencio a uno por worker: acá se exige que llegue al disco."""
+    from app.routers import intelligence as R
+    from app.utils.shared_cache import SharedTTLCache
+    ov = client.get("/intelligence/overview").json()
+    assert client.get("/intelligence/opportunities").status_code == 200
+    assert client.get("/intelligence/map").status_code == 200
+    assert R._INTEL_SHARED._disk_off is False
+    otro = SharedTTLCache("inteligencia", ttl_seconds=1800.0, stale_seconds=5400.0)
+    otro._dir = R._INTEL_SHARED._dir  # otro worker: misma carpeta, memoria vacía
+    assert otro.get(("overview",))["resumen"] == ov["resumen"]
+    census = otro.get(("census",))
+    pdv_id = world["pdvs"][0].PdvId
+    assert census.pdvs[pdv_id].Name == world["pdvs"][0].Name and otro.get(("opportunities",)) is not None
+
+
+def test_un_derivado_vencido_se_rearma_con_censo_nuevo_no_con_el_vencido(client, monkeypatch, world):
+    import time
+    from app.routers import intelligence as R
+    from app.utils.shared_cache import SharedTTLCache
+    now = [time.time()]
+    monkeypatch.setattr(SharedTTLCache, "_clock", lambda self: now[0])
+    builds = []
+    real = R.I.load_census
+    monkeypatch.setattr(R.I, "load_census", lambda db, scope: builds.append(now[0]) or real(db, scope))
+    usados = []
+    real_overview = R.I.build_overview
+    monkeypatch.setattr(R.I, "build_overview", lambda db, census, scope: usados.append(census) or real_overview(db, census, scope))
+    primero = client.get("/intelligence/overview").json()["generadoEl"]
+    now[0] += 1800 + 60  # vencieron los dos, dentro de lo que se conserva
+    assert client.get("/intelligence/overview").json()["generadoEl"] == primero  # el vencido, sin esperar
+    for _ in range(200):
+        with R._INTEL_SHARED._refresh_guard:
+            if not R._INTEL_SHARED._refreshing:
+                break
+        time.sleep(0.02)
+    # El overview nuevo se armó con un censo construido AHORA, no con el del ciclo anterior.
+    assert len(builds) == 2 and builds[1] == now[0]
+    assert len(usados) == 2 and usados[1] is not usados[0]
+    assert R._INTEL_SHARED.get(("overview",)) is not None and R._INTEL_SHARED.get(("census",)) is not None
 
 
 def test_warm_precalienta_el_censo_una_vez_y_sin_bloquear(client, monkeypatch, world):

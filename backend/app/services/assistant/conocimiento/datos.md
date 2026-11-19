@@ -10,7 +10,7 @@ Para cada PDV y producto hay tres situaciones posibles:
 | No | El trade relevó explícitamente que no lo trabaja |
 | Sin dato | Nadie lo relevó (no hay respuesta) |
 
-"Sin dato" nunca es "No". Los "No" anteriores a una fecha de corte histórica tampoco cuentan, porque en esa época la app no distinguía "no" de "no relevado" (`get_cobertura_datos` informa el corte). Vale la última respuesta conocida de cada PDV para cada producto.
+"Sin dato" nunca es "No". Los "No" anteriores a una fecha de corte histórica tampoco cuentan, porque en esa época la app no distinguía "no" de "no relevado" (el bloque `cobertura` de los resultados lo informa como `losNoCuentanDesde`). Vale la última respuesta conocida de cada PDV para cada producto.
 
 ## Indicadores de Inteligencia (censo histórico)
 
@@ -61,5 +61,5 @@ Un mismo PDV puede tener varias oportunidades: "cantidad de oportunidades" no es
 
 ## Frescura
 
-- Inteligencia y el Tablero se recalculan como mucho cada 30 y 10 minutos: una visita recién cargada puede tardar en aparecer.
-- Antes de la primera visita registrada en la app (la informa `get_cobertura_datos`) no hay datos, y eso no significa que no hubo actividad.
+- Inteligencia se recalcula cada 30 minutos (en el peor caso muestra datos de hasta 2 horas) y el Tablero cada 10: una visita recién cargada puede tardar en aparecer. El bloque `cobertura` dice cuándo se calculó.
+- Antes de la primera visita registrada en la app (la informa `get_cobertura_datos`, o `censoConDatosDesde` en el bloque `cobertura`) no hay datos, y eso no significa que no hubo actividad.

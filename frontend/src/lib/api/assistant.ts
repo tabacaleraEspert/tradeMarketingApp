@@ -28,6 +28,8 @@ export interface AssistantAskRequest {
 export type AssistantEvent =
   | { type: "tool"; label: string }
   | { type: "text"; delta: string }
+  /** Lo mostrado hasta acá no era la respuesta (texto previo a una herramienta): se descarta. */
+  | { type: "reset" }
   | { type: "error"; message: string }
   | { type: "end"; text: string; durationMs: number; costUsd: number };
 
@@ -125,6 +127,8 @@ export function toAssistantEvent(ev: SseEvent): AssistantEvent | null {
   switch (ev.event) {
     case "tool":
       return typeof payload.label === "string" ? { type: "tool", label: payload.label } : null;
+    case "reset":
+      return { type: "reset" };
     case "text":
       return typeof payload.delta === "string" ? { type: "text", delta: payload.delta } : null;
     case "error":

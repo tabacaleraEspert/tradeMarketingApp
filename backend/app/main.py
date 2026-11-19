@@ -523,6 +523,27 @@ def _chain_schema_problems(db: Session) -> list[str]:
 
 
 @app.on_event("startup")
+def _prewarm_intelligence_on_startup() -> None:
+    """Arma en segundo plano el censo de Inteligencia (lo usan la sección y el
+    asistente): en frío tarda de 10 s a más de un minuto contra la base, y sin
+    esto lo pagaba el primer usuario después de cada deploy. Solo contra Azure
+    SQL; el lock del caché compartido hace que lo calcule un solo worker."""
+    if settings.resolved_database_url.startswith("sqlite"):
+        return
+    import logging
+    import threading
+
+    def run() -> None:
+        try:
+            from .routers import intelligence
+            intelligence.prewarm()
+        except Exception:
+            logging.getLogger("app").exception("No se pudo precalentar Inteligencia al arrancar")
+
+    threading.Thread(target=run, daemon=True, name="intel-prewarm").start()
+
+
+@app.on_event("startup")
 def _check_chain_schema_on_startup() -> None:
     import logging
     log = logging.getLogger("app")

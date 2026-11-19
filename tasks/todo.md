@@ -62,6 +62,23 @@ Preguntas abiertas: nómina (¿activadores, Riccardi, "Usuario prueba"?) · día
 
 ---
 
+# Puchi v1.1 + censo de Inteligencia más rápido (2026-11-19) — COMMIT LOCAL, falta push e índices
+
+Medido en prod (S0) el 19/11. Antes: pregunta en frío 60–103 s y cortada (4 de 11 turnos reales); en caliente 8–20 s.
+Después (local contra prod, OpenAI real): frío 24 s completa; caliente 6–8 s; siempre 1 herramienta y 2 vueltas.
+
+- [x] Censo: la base filtra (PDV activo, producto de catálogo, dato real) y Python consolida. ~17,5 s → 7–14 s, resultado idéntico (paridad viejo/nuevo campo por campo contra prod). **`ROW_NUMBER` en SQL fue peor en la S0: 24 s y base al 100%** — no repetir.
+- [x] Overview: GPS/foto por join de fecha en vez de ~15 `IN` de a 1000 → de ~10 s a ~1 s.
+- [x] PDVs del censo como `PdvLite` (plano, picklable); ya no hay entidades ORM en el caché.
+- [x] Caché compartido entre los 4 workers (`SharedTTLCache.get_or_build`): vigente 30 min, sirve vencido hasta 2 h mientras UN worker recalcula en segundo plano; precalentado al arrancar el contenedor. Scopes de manager siguen en el caché por proceso.
+- [x] Herramientas de censo traen bloque `cobertura` → el modelo ya no gasta una vuelta en `get_cobertura_datos`. Fechas dd/mm/aaaa en hora AR.
+- [x] Streaming en las vueltas de herramientas (`stream_round` + evento `reset`).
+- [x] Front: conversación en store de módulo (sobrevive a navegar entre /admin, /inteligencia, /tablero), se borra al cambiar de usuario o salir; corte por silencio a los 150 s; segundos transcurridos pasados los 10 s.
+- [x] Revisión independiente: 11 hallazgos, corregidos los que aplican (derivados armados con censo vencido, lock vencido ⇒ no recalcular en paralelo, escrituras simultáneas, burbuja vacía, vencimiento que borraba la respuesta, etc.).
+- [ ] **Índices en prod** — `python scripts/ddl_perf_indexes_20261119.py` (dry-run ok). Fuera de horario de campo: cada CREATE deja la S0 al tope unos minutos. Medir antes/después censo y tablero TMR.
+- [ ] Tras el deploy: verificar en prod preflight CORS, precalentado en el log de arranque y una pregunta en frío.
+- [ ] No hecho (del plan): tools en paralelo (con la cobertura adentro casi todo turno usa 1 tool y la S0 no paraleliza), `listar_pdvs` en una pasada (0,5–1,4 s, poco que ganar), tablero TMR al caché compartido (**es lo más lento que queda: 5–14 s en frío**; necesita invalidación entre workers), `reasoning_effort`.
+
 # Explotación de datos v2 — Asistente "Puchi" (2026-11-17) — EN PROD 17/11 (553b9a5)
 
 Plan: `~/.claude/plans/stateless-cooking-key.md`. Patrón Bachi/RRHH portado a FastAPI+React. OpenAI gpt-5.2 (misma key que RRHH/Horeca) · FAB en todo el admin · solo admin · solo lectura.

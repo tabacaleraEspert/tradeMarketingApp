@@ -27,6 +27,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from ..auth import get_current_user, require_role
+from .. import database
 from ..config import settings
 from ..database import get_db
 from ..hierarchy import visible_pdv_ids, visible_user_ids
@@ -58,11 +59,82 @@ def _scope_key(scope: Optional[set[int]], current_user: UserModel):
     return "all" if scope is None else current_user.UserId
 
 
+# El scope completo (admins) se guarda compartido entre los workers y se sirve
+# vencido mientras se recalcula en segundo plano: armar el censo contra la base
+# S0 tarda de 10 s a más de un minuto, y nadie tiene que esperarlo salvo el
+# primer pedido después de un deploy (y a ese lo cubre `prewarm`). Vigente
+# 30 min; vencido se conserva 90 min más: lo que se ve tiene como mucho 2 h.
+# El namespace lleva la huella del código: lo que guardó otra versión no se lee.
+_INTEL_SHARED = SharedTTLCache(
+    "inteligencia",
+    ttl_seconds=1800.0,
+    stale_seconds=5400.0,
+    namespace=f"{settings.resolved_database_url}|{I.cache_version()}",
+)
+
+
+def _own_session(fn):
+    """`fn(db)` con una sesión propia: lo que se calcula para el caché
+    compartido puede correr en un thread de recálculo, sin request."""
+    def run():
+        db = database.SessionLocal()
+        try:
+            return fn(db)
+        finally:
+            db.close()
+    return run
+
+
+def _census_all(allow_stale: bool = True) -> I.Census:
+    return _INTEL_SHARED.get_or_build(
+        ("census",), _own_session(lambda db: I.load_census(db, None)), allow_stale=allow_stale)
+
+
+def _census_fresh() -> I.Census:
+    """El censo para ARMAR un derivado: vigente, nunca el vencido. Si no, el
+    derivado nuevo saldría con datos del ciclo anterior y fecha de recién hecho
+    (los derivados sí se sirven vencidos mientras tanto: quien pide no espera)."""
+    return _census_all(allow_stale=False)
+
+
 def _census_cached(db: Session, current_user: UserModel) -> tuple[I.Census, Optional[set[int]]]:
     pdv_scope = visible_pdv_ids(db, current_user)
-    key = ("census", _scope_key(pdv_scope, current_user))
+    if pdv_scope is None:
+        return _census_all(), None
+    key = ("census", current_user.UserId)
     census = _INTEL_CACHE.get_or_build(key, lambda: I.load_census(db, pdv_scope))
     return census, pdv_scope
+
+
+def _derived(name: str, db: Session, current_user: UserModel, build):
+    """Un derivado del censo (`build(db, census)`), cacheado por scope. Mira su
+    propia entrada ANTES de pedir el censo: si el derivado está vigente no hace
+    falta rearmar un censo vencido para devolverlo."""
+    pdv_scope = visible_pdv_ids(db, current_user)
+    if pdv_scope is None:
+        return _INTEL_SHARED.get_or_build((name,), _own_session(lambda own_db: build(own_db, _census_fresh())))
+    return _INTEL_CACHE.get_or_build(
+        (name, current_user.UserId),
+        lambda: build(db, _census_cached(db, current_user)[0]),
+    )
+
+
+def _overview(db: Session, current_user: UserModel) -> dict:
+    user_scope = visible_user_ids(db, current_user)
+    return _derived("overview", db, current_user, lambda d, census: I.build_overview(d, census, user_scope))
+
+
+def _opportunities_full(db: Session, current_user: UserModel) -> dict:
+    return _derived("opportunities", db, current_user, lambda _d, census: I.build_opportunities(census))
+
+
+def prewarm() -> None:
+    """Deja armado el scope completo (censo, overview, oportunidades). Lo llama
+    el arranque del contenedor; el lock compartido hace que lo calcule un solo
+    worker y el resto lo lea."""
+    _INTEL_SHARED.build_if_idle(
+        ("overview",), _own_session(lambda db: I.build_overview(db, _census_fresh(), None)))
+    _INTEL_SHARED.build_if_idle(("opportunities",), lambda: I.build_opportunities(_census_fresh()))
 
 
 @router.get("/overview")
@@ -70,10 +142,7 @@ def get_overview(
     db: Session = Depends(get_db),
     current_user: UserModel = Depends(get_current_user),
 ):
-    census, pdv_scope = _census_cached(db, current_user)
-    user_scope = visible_user_ids(db, current_user)
-    key = ("overview", _scope_key(pdv_scope, current_user))
-    return _INTEL_CACHE.get_or_build(key, lambda: I.build_overview(db, census, user_scope))
+    return _overview(db, current_user)
 
 
 @router.get("/opportunities")
@@ -90,9 +159,7 @@ def get_opportunities(
 ):
     """El motor completo se cachea por scope; los filtros y el paginado se
     aplican en memoria por request (los agregados son siempre del total)."""
-    census, pdv_scope = _census_cached(db, current_user)
-    key = ("opportunities", _scope_key(pdv_scope, current_user))
-    full = _INTEL_CACHE.get_or_build(key, lambda: I.build_opportunities(census))
+    full = _opportunities_full(db, current_user)
 
     items = full["items"]
     if zona:
@@ -158,9 +225,7 @@ def get_map(
     db: Session = Depends(get_db),
     current_user: UserModel = Depends(get_current_user),
 ):
-    census, pdv_scope = _census_cached(db, current_user)
-    key = ("map", _scope_key(pdv_scope, current_user))
-    return _INTEL_CACHE.get_or_build(key, lambda: I.build_map(db, census))
+    return _derived("map", db, current_user, lambda d, census: I.build_map(d, census))
 
 
 @router.get("/behavior")

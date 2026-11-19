@@ -17,8 +17,9 @@ import logging
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, Callable, Optional
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 from sqlalchemy import func
@@ -179,6 +180,36 @@ def _schema(props: dict, required: tuple[str, ...] = ()) -> dict:
 def _overview(ctx: ToolCtx) -> dict:
     from ...routers import intelligence as R
     return R.get_overview(db=ctx.db, current_user=ctx.user)
+
+
+_AR = ZoneInfo("America/Argentina/Buenos_Aires")
+
+
+def _fecha(dt, with_time: bool = False) -> Optional[str]:
+    """Fecha (y hora) de Argentina como dd/mm/aaaa: el modelo no convierte husos."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(_AR).strftime("%d/%m/%Y %H:%M" if with_time else "%d/%m/%Y")
+
+
+def _cobertura(ctx: ToolCtx, ov: dict) -> dict:
+    """Lo esencial de la cobertura de los datos, para adjuntar a cada resultado
+    que sale del censo: así el modelo no gasta una vuelta entera en pedir
+    `get_cobertura_datos` antes de cada consulta."""
+    from ..coverage_semantics import get_coverage_cutoff
+    r = ov["resumen"]
+    cutoff = get_coverage_cutoff(ctx.db)
+    return {
+        "alcance": "todo el país (no el filtro de esta consulta)",
+        "pdvsActivos": r["pdvsActivos"],
+        "pdvsCensados": r["censados"],
+        "pdvsSinCensar": r["pdvsActivos"] - r["censados"],
+        "censoConDatosDesde": ov["datosDesde"],
+        "losNoCuentanDesde": _fecha(cutoff),
+        "calculadoEl": ov["generadoEl"],
+    }
 
 
 def _pdv_filters(**kw):
@@ -360,8 +391,7 @@ def _resumen_inteligencia(ctx: ToolCtx, args: dict) -> str:
     ov = _overview(ctx)
     return compact.objeto({
         "corte": "censo histórico consolidado (última respuesta por PDV y producto)",
-        "generadoEl": ov["generadoEl"],
-        "datosDesde": ov["datosDesde"],
+        "cobertura": _cobertura(ctx, ov),
         "mesesDeDatos": ov["mesesDeDatos"],
         "resumen": ov["resumen"],
         "visitasPorMes": ov["visitasPorMes"],
@@ -373,7 +403,8 @@ def _zonas(ctx: ToolCtx, args: dict) -> str:
     ov = _overview(ctx)
     zona = _zone(ctx, args)
     if zona is None:
-        return compact.lista(ov["zonas"], extra={"corte": "censo histórico; visitas30d = últimos 30 días"})
+        return compact.lista(ov["zonas"], extra={
+            "corte": "censo histórico; visitas30d = últimos 30 días", "cobertura": _cobertura(ctx, ov)})
     row = next((z for z in ov["zonas"] if z["zonaId"] == zona[0]), None)
     if row is None:
         return f"SIN_RESULTADOS: la zona {zona[1]} no tiene PDVs activos."
@@ -382,6 +413,7 @@ def _zonas(ctx: ToolCtx, args: dict) -> str:
         # % de PDVs con cigarrillos relevados que trabajan cada fabricante.
         "presenciaFabricantes": ov["competencia"].get(row["zona"]),
         "presenciaNacional": ov["competencia"].get("Nacional"),
+        "cobertura": _cobertura(ctx, ov),
     })
 
 
@@ -392,7 +424,8 @@ def _trades(ctx: ToolCtx, args: dict) -> str:
     if zona is not None:
         rows = [t for t in rows if _norm(t["zona"]) == _norm(zona[1])]
     return compact.lista(
-        rows, extra={"corte": "cartera y censo históricos; visitas30d/gps/foto = últimos 30 días"}
+        rows, extra={"corte": "cartera y censo históricos; visitas30d/gps/foto = últimos 30 días",
+                     "cobertura": _cobertura(ctx, ov)}
     )
 
 
@@ -400,7 +433,7 @@ def _productos(ctx: ToolCtx, args: dict) -> str:
     ov = _overview(ctx)
     return compact.objeto({
         "corte": "censo histórico; pct = % de PDVs censados que lo trabajan; precios relevados y validados",
-        "pdvsCensados": ov["resumen"]["censados"],
+        "cobertura": _cobertura(ctx, ov),
         "productosEspert": compact.tabla(
             ov["portfolio"], ["producto", "categoria", "pdvs", "pct", "precioProm"], max_rows=60
         ),
@@ -424,10 +457,7 @@ def _oportunidades(ctx: ToolCtx, args: dict) -> str:
     trade_id = _int(args, "trade_id")
     # El motor completo cacheado (misma entrada que usa GET /intelligence/opportunities),
     # filtrado acá: el handler pagina con tope 5000 y los conteos tienen que ser del total.
-    census, pdv_scope = R._census_cached(ctx.db, ctx.user)
-    full = R._INTEL_CACHE.get_or_build(
-        ("opportunities", R._scope_key(pdv_scope, ctx.user)), lambda: R.I.build_opportunities(census)
-    )
+    full = R._opportunities_full(ctx.db, ctx.user)
     items = [
         r for r in full["items"]
         if (zona is None or r["zona"] == zona[1])
@@ -440,6 +470,7 @@ def _oportunidades(ctx: ToolCtx, args: dict) -> str:
         "pdvsDistintos": len({r["pdvId"] for r in items}),
         "totalSinFiltros": full["total"],
         "pdvsACompletar": full["aCompletar"]["count"],
+        "cobertura": _cobertura(ctx, _overview(ctx)),
     }
     if modo == "resumen":
         header.update({
@@ -571,20 +602,22 @@ def _cobertura_datos(ctx: ToolCtx, args: dict) -> str:
     cutoff = get_coverage_cutoff(db)
     r = ov["resumen"]
     return compact.objeto({
-        "primeraVisitaUtc": first.strftime("%Y-%m-%d") if first else None,
-        "ultimaVisitaUtc": last.strftime("%Y-%m-%d %H:%M") if last else None,
-        "visitasTotales": n,
+        "primeraVisita": _fecha(first),
+        "ultimaVisita": _fecha(last, with_time=True),  # hora de Argentina
+        # Todas las cargadas, también las de PDVs hoy inactivos: puede superar a
+        # las del resumen de Inteligencia, que cuenta solo PDVs activos.
+        "visitasTotalesIncluyendoPdvsInactivos": n,
         "censoDatosDesde": ov["datosDesde"],
         "censoMesesDeDatos": ov["mesesDeDatos"],
         "censoGeneradoEl": ov["generadoEl"],
-        "corteNoExplicito": cutoff.strftime("%Y-%m-%d") if cutoff else None,
+        "losNoCuentanDesde": _fecha(cutoff),
         "pdvsActivos": r["pdvsActivos"],
         "pdvsCensados": r["censados"],
         "pdvsSinCensar": r["pdvsActivos"] - r["censados"],
         "pdvsACompletar": r["aCompletar"],
-        "nota": ("Los 'No' del censo anteriores a corteNoExplicito no cuentan como dato. "
+        "nota": ("Los 'No' del censo anteriores a losNoCuentanDesde no cuentan como dato. "
                  "Un PDV sin censar o un producto sin respuesta es 'sin dato', no 'no trabaja'. "
-                 "Inteligencia se recalcula cada 30 min y el Tablero TMR cada 10."),
+                 "Inteligencia se recalcula cada 30 min (puede mostrar datos de hasta 2 h) y el Tablero TMR cada 10."),
     })
 
 
@@ -727,8 +760,9 @@ TOOLS: tuple[Tool, ...] = (
     ),
     Tool(
         "get_cobertura_datos",
-        "Desde y hasta cuándo hay datos, cuántos PDVs están sin censar y cuál es el corte del censo. Usala ANTES "
-        "de afirmar 'no hay', 'ninguno' o un total histórico.",
+        "Detalle de qué datos hay cargados: primera y última visita, cuántos PDVs están sin censar y desde cuándo "
+        "cuentan los 'No' del censo. Las herramientas de censo ya traen un bloque `cobertura` con lo esencial: "
+        "usala solo si preguntan por los datos en sí o si tu resultado no trae ese bloque.",
         "verificando la cobertura de los datos…",
         _schema({}),
         _cobertura_datos,

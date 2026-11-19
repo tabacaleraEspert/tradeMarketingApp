@@ -56,6 +56,7 @@ from ..models.supplier import SupplierSeller
 from ..models.user import Role as RoleModel, UserRole as UserRoleModel
 from .coverage_semantics import get_coverage_cutoff, product_brand, row_is_known
 from .kpi_engine import filter_price_outliers
+from .tmr_dashboard import _known_coverage_sql
 
 # ---------------------------------------------------------------------------
 # Definiciones del motor
@@ -124,6 +125,48 @@ class ProductInfo:
     is_capsule: bool
     brand: str = ""
     is_active: bool = True
+
+
+def cache_version() -> str:
+    """Huella del código de este módulo: el censo y sus derivados se guardan en
+    disco (caché compartido entre workers) con la forma que les da este archivo."""
+    import hashlib
+    with open(__file__, "rb") as fh:
+        return hashlib.sha1(fh.read()).hexdigest()[:12]
+
+
+# Columnas del PDV que usa Inteligencia (censo, mapa y ficha). El orden es el
+# de los campos de `PdvLite`.
+PDV_COLUMNS = (
+    "PdvId", "Code", "Name", "ZoneId", "ChannelId", "Channel", "ChainId", "AssignedUserId",
+    "SellsLooseCigarettes", "Lat", "Lon", "Address", "City", "ContactName", "ContactPhone",
+    "MonthlyVolume", "Category", "OpeningTime", "ClosingTime",
+)
+
+
+@dataclass(slots=True)
+class PdvLite:
+    """Un PDV del censo: copia plana (picklable) de las columnas de arriba."""
+
+    PdvId: int
+    Code: Optional[str]
+    Name: str
+    ZoneId: Optional[int]
+    ChannelId: Optional[int]
+    Channel: Optional[str]
+    ChainId: Optional[int]
+    AssignedUserId: Optional[int]
+    SellsLooseCigarettes: Optional[bool]
+    Lat: Any
+    Lon: Any
+    Address: Optional[str]
+    City: Optional[str]
+    ContactName: Optional[str]
+    ContactPhone: Optional[str]
+    MonthlyVolume: Optional[int]
+    Category: Optional[str]
+    OpeningTime: Any
+    ClosingTime: Any
 
 
 @dataclass
@@ -206,15 +249,13 @@ def load_census(db: Session, pdv_scope: Optional[set[int]]) -> Census:
     c.catalog_own = {pid for pid in c.catalog_active if c.products[pid].is_own}
     c.cutoff = get_coverage_cutoff(db)
 
-    for p in db.query(PDV).filter(PDV.IsActive == True).all():  # noqa: E712
-        if pdv_scope is None or p.PdvId in pdv_scope:
-            c.pdvs[p.PdvId] = p
-    # El censo se cachea 30 min y lo leen otros requests: los PDVs tienen que
-    # quedar sueltos de ESTA sesión. Si no, un commit o rollback posterior de la
-    # sesión que lo construyó (p.ej. la del asistente, que commitea su auditoría)
-    # los expira y el caché entero empieza a tirar DetachedInstanceError.
-    for p in c.pdvs.values():
-        db.expunge(p)
+    # Solo las columnas que usa Inteligencia, como objetos planos: el censo se
+    # cachea y lo leen otros requests y otros workers (pickle), así que no puede
+    # llevar entidades ORM atadas a ESTA sesión (un commit posterior las expira
+    # y el caché entero tira DetachedInstanceError), ni los JSON pesados del PDV.
+    for row in db.query(*(getattr(PDV, col) for col in PDV_COLUMNS)).filter(PDV.IsActive == True).all():  # noqa: E712
+        if pdv_scope is None or row.PdvId in pdv_scope:
+            c.pdvs[row.PdvId] = PdvLite(*row)
 
     c.zone_names = {z.ZoneId: z.Name for z in db.query(Zone).all()}
     c.channel_names = {ch.ChannelId: ch.Name for ch in db.query(Channel).all()}
@@ -223,39 +264,47 @@ def load_census(db: Session, pdv_scope: Optional[set[int]]) -> Census:
 
     # El escaneo caro: todo el histórico de VisitCoverage (productos de catálogo;
     # los "Otros" a mano no traen fabricante y no sirven para competencia).
-    rows = (
-        db.query(
-            Visit.PdvId, Visit.OpenedAt,
-            VisitCoverage.ProductId, VisitCoverage.Works,
-            VisitCoverage.Price, VisitCoverage.Availability,
-            VisitCoverage.CreatedAt,
-        )
-        .join(Visit, Visit.VisitId == VisitCoverage.VisitId)
-        .filter(VisitCoverage.ProductId.isnot(None))
-        .all()
-    )
-
+    # La base filtra (PDV activo, producto de catálogo, dato real) y manda las
+    # filas sin ordenar; "la más nueva por PDV y producto" se elige acá.
+    # Medido en prod (S0, 19/11/2026): así ~4 s y CPU de la base baja; con
+    # ROW_NUMBER en SQL eran ~24 s con la base al 100%; sin filtrar, ~7 s.
     # Filas sin dato real (No pre-corte) se descartan ANTES de consolidar: un
     # "Sí" viejo debe sobrevivir a un "No" ambiguo más nuevo.
-    latest: dict[tuple[int, int], tuple[datetime, bool, Optional[float], Optional[str]]] = {}
+    rows = (
+        db.query(
+            Visit.PdvId, Visit.OpenedAt, VisitCoverage.VisitId,
+            VisitCoverage.ProductId, VisitCoverage.Works,
+            VisitCoverage.Price, VisitCoverage.Availability,
+        )
+        .join(Visit, Visit.VisitId == VisitCoverage.VisitId)
+        .join(PDV, PDV.PdvId == Visit.PdvId)
+        .filter(
+            PDV.IsActive == True,  # noqa: E712
+            VisitCoverage.ProductId.isnot(None),
+            _known_coverage_sql(c.cutoff),
+        )
+        .all()
+    )
+    # Clave de orden (OpenedAt, VisitId): el desempate entre dos visitas con la
+    # misma fecha es explícito, no "la que la base devolvió primero".
+    latest: dict[tuple[int, int], tuple[tuple, bool, Optional[float], Optional[str]]] = {}
     total = 0
-    for pdv_id, opened_at, prod_id, works, price, avail, created_at in rows:
+    for pdv_id, opened_at, visit_id, prod_id, works, price, avail in rows:
         if pdv_id not in c.pdvs or prod_id not in c.products:
-            continue
-        if not row_is_known(bool(works), created_at, c.cutoff):
             continue
         total += 1
         key = (pdv_id, prod_id)
+        order = (opened_at, visit_id)
         prev = latest.get(key)
-        if prev is None or opened_at > prev[0]:
-            latest[key] = (opened_at, bool(works), float(price) if price else None, avail)
+        if prev is None or order > prev[0]:
+            latest[key] = (order, bool(works), float(price) if price else None, avail)
     c.total_relevamientos = total
 
     c.works = defaultdict(set)
     c.surveyed = defaultdict(set)
     c.quiebre = defaultdict(set)
     price_rows = []
-    for (pdv_id, prod_id), (_at, works, price, avail) in latest.items():
+    for (pdv_id, prod_id), (_order, works, price, avail) in latest.items():
         c.censados.add(pdv_id)
         c.surveyed[pdv_id].add(prod_id)
         if works:
@@ -522,22 +571,25 @@ def build_overview(db: Session, census: Census, user_scope: Optional[set[int]]) 
             if opened >= since_30d:
                 visits_30d_by_user[v.UserId].append(v.VisitId)
 
-    recent_ids = [vid for vids in visits_30d_by_user.values() for vid in vids]
+    # Visitas recientes con GPS / con foto: un join por fecha en vez de mandar
+    # los ids de vuelta en lotes de 1000 (eran ~15 idas y vueltas de ~1 s).
+    recent_ids = {vid for vids in visits_30d_by_user.values() for vid in vids}
     gps_visits: set[int] = set()
     photo_visits: set[int] = set()
     if recent_ids:
-        # Lote de a 1000 para no pisar el límite de parámetros de SQL Server.
-        for i in range(0, len(recent_ids), 1000):
-            chunk = recent_ids[i:i + 1000]
-            gps_visits.update(
-                vid for (vid,) in db.query(VisitCheck.VisitId)
-                .filter(VisitCheck.VisitId.in_(chunk), VisitCheck.Lat.isnot(None))
-                .distinct().all()
-            )
-            photo_visits.update(
-                vid for (vid,) in db.query(VisitPhoto.VisitId)
-                .filter(VisitPhoto.VisitId.in_(chunk)).distinct().all()
-            )
+        since_sql = since_30d.replace(tzinfo=None) - timedelta(days=1)  # margen: el corte fino es `recent_ids`
+        gps_visits = recent_ids & {
+            vid for (vid,) in db.query(VisitCheck.VisitId)
+            .join(Visit, Visit.VisitId == VisitCheck.VisitId)
+            .filter(Visit.OpenedAt >= since_sql, VisitCheck.Lat.isnot(None))
+            .distinct().all()
+        }
+        photo_visits = recent_ids & {
+            vid for (vid,) in db.query(VisitPhoto.VisitId)
+            .join(Visit, Visit.VisitId == VisitPhoto.VisitId)
+            .filter(Visit.OpenedAt >= since_sql)
+            .distinct().all()
+        }
 
     trades = []
     for uid in vendedor_ids:

@@ -2,6 +2,7 @@ import { saveTokens, clearTokens, getAccessToken, getRefreshToken, getTokenExpir
 import type { LoginResponse } from "@/lib/api";
 import { authApi } from "@/lib/api";
 import { clearAllOfflineState } from "@/lib/offline/queue";
+import { clearOnLogout as clearAssistantOnLogout } from "@/app/components/assistant/assistantStore";
 
 export interface StoredUser {
   id: string;
@@ -186,6 +187,8 @@ export function logout(): void {
   localStorage.removeItem(IMPERSONATION_ORIGIN_KEY);
   clearTokens();
   authApi.invalidateMe();
+  // La conversación con Puchi (en memoria) es del usuario que se va.
+  clearAssistantOnLogout();
 }
 
 /** True si hay un access token presente (no valida expiración, eso lo hace el client al llamar). */

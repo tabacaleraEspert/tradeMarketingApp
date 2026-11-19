@@ -9,6 +9,10 @@ Lecciones heredadas de Bachi / RRHH:
 """
 from __future__ import annotations
 
+import time
+
+import httpx
+
 from typing import Iterator, Union
 
 from .provider import Message, Round, ToolCall, ToolDef, Usage
@@ -48,6 +52,9 @@ def _usage(u) -> Usage:
     return Usage(input=u.prompt_tokens or 0, output=u.completion_tokens or 0, cached=cached or 0)
 
 
+READ_GAP_S = 30.0  # silencio máximo entre dos pedazos de un stream
+
+
 class OpenAIProvider:
     def __init__(self, api_key: str, model: str):
         from openai import OpenAI  # import lazy: sin key la dependencia ni se toca
@@ -72,6 +79,57 @@ class OpenAIProvider:
             for c in (msg.tool_calls or [])
         )
         return Round(text=msg.content or None, calls=calls, usage=_usage(resp.usage))
+
+    def stream_round(
+        self, messages: list[Message], tools: list[ToolDef], max_tokens: int, timeout: float
+    ) -> Iterator[Union[str, Round]]:
+        deadline = time.monotonic() + timeout  # `timeout` del SDK es por lectura, no total
+        usage = Usage()
+        text = ""
+        calls: dict[int, dict] = {}
+        stream = self._client.chat.completions.create(
+            model=self._model,
+            messages=_to_wire(messages),
+            tools=_tools_wire(tools),
+            max_completion_tokens=max_tokens,
+            # Total acotado por `deadline`; entre un pedazo y otro, como mucho
+            # READ_GAP_S: un stream que se queda mudo no puede comerse el turno.
+            timeout=httpx.Timeout(timeout, read=min(timeout, READ_GAP_S)),
+            stream=True,
+            stream_options={"include_usage": True},
+            extra_body=self._cache,
+        )
+        try:
+            for chunk in stream:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("la vuelta superó su tiempo")
+                if chunk.usage is not None:
+                    usage = _usage(chunk.usage)
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                for tc in delta.tool_calls or []:
+                    slot = calls.setdefault(tc.index, {"id": "", "name": "", "args": ""})
+                    if tc.id:
+                        slot["id"] = tc.id
+                    if tc.function is not None:
+                        if tc.function.name:
+                            slot["name"] = tc.function.name
+                        if tc.function.arguments:
+                            slot["args"] += tc.function.arguments
+                if delta.content:
+                    text += delta.content
+                    yield delta.content
+        finally:
+            stream.close()
+        yield Round(
+            text=text or None,
+            calls=tuple(
+                ToolCall(id=c["id"], name=c["name"], args_json=c["args"] or "{}")
+                for _i, c in sorted(calls.items())
+            ),
+            usage=usage,
+        )
 
     def stream_closing(
         self, messages: list[Message], tools: list[ToolDef], max_tokens: int, timeout: float

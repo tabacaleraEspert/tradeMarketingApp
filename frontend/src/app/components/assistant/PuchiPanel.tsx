@@ -13,17 +13,34 @@ const SUGGESTIONS = [
 ];
 
 const MAX_INPUT_HEIGHT = 96; // 4 líneas de 20px + padding
+/** Pasado este tiempo de espera se muestra cuánto va, al lado de la etiqueta de progreso. */
+const SHOW_ELAPSED_AFTER_S = 10;
+
+/** Segundos transcurridos desde `startedAt`, actualizados una vez por segundo; 0 si no hay nada en curso. */
+function useElapsedSeconds(startedAt: number | null): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (startedAt === null) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [startedAt]);
+  return startedAt === null ? 0 : Math.max(0, Math.floor((now - startedAt) / 1000));
+}
 
 interface PuchiPanelProps {
   assistant: ReturnType<typeof useAssistant>;
   avatarState: PuchiState;
+  /** Momento (ms) en que salió la pregunta en curso; null si no hay ninguna. */
+  questionStartedAt?: number | null;
   onClose: () => void;
 }
 
-export function PuchiPanel({ assistant, avatarState, onClose }: PuchiPanelProps) {
+export function PuchiPanel({ assistant, avatarState, questionStartedAt = null, onClose }: PuchiPanelProps) {
   const { messages, status, toolLabel, send, reset } = assistant;
   const answering = status === "answering";
   const [draft, setDraft] = useState("");
+  const elapsedS = useElapsedSeconds(answering ? questionStartedAt : null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -92,7 +109,7 @@ export function PuchiPanel({ assistant, avatarState, onClose }: PuchiPanelProps)
             setDraft("");
             inputRef.current?.focus();
           }}
-          disabled={answering || messages.length === 0}
+          disabled={messages.length === 0}
           className="inline-flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-semibold text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
         >
           <RotateCcw size={14} />
@@ -136,7 +153,10 @@ export function PuchiPanel({ assistant, avatarState, onClose }: PuchiPanelProps)
             {showProgress && (
               <div className="flex items-center gap-2 text-sm text-muted-foreground">
                 <PuchiAvatar size={40} state="thinking" />
-                <span>{toolLabel ?? "pensando…"}</span>
+                <span>
+                  {toolLabel ?? "pensando…"}
+                  {elapsedS > SHOW_ELAPSED_AFTER_S && <span className="tabular-nums"> {elapsedS} s</span>}
+                </span>
               </div>
             )}
           </div>

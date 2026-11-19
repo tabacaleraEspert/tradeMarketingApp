@@ -58,6 +58,11 @@ class ChatProvider(Protocol):
     ) -> Round:
         """Una vuelta: el modelo puede responder o pedir herramientas."""
 
+    # Opcional — `stream_round(messages, tools, max_tokens, timeout)`: la misma
+    # vuelta que `complete`, pero emitiendo los deltas de texto (str) a medida
+    # que llegan y terminando SIEMPRE con el `Round` completo. Si el proveedor
+    # la tiene, el loop la usa para que la respuesta se vea mientras se escribe.
+
     def stream_closing(
         self, messages: list[Message], tools: list[ToolDef], max_tokens: int, timeout: float
     ) -> Iterator[Union[str, Usage]]:
