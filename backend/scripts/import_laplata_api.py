@@ -25,7 +25,7 @@ Uso (desde backend/):
         --users "CHRISTIAN=activadoru@espert.com.ar:Activador U,PABLO=activadord@espert.com.ar:Activador D" \
         --manager-email juampi@espert.com.ar --channel Quiosco [--commit]
 
-Token alternativo: --token (sale del localStorage: JSON.parse(localStorage.getItem('espert.tokens')).accessToken).
+Token alternativo: --token (sale del localStorage del front: localStorage.getItem('espert.access_token')).
 """
 from __future__ import annotations
 

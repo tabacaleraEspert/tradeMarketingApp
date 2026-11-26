@@ -1018,14 +1018,17 @@ def validate_visit_close(visit_id: int, db: Session = Depends(get_db)):
             .all()
         )
         if required_qs:
-            answered_qids = {
-                a.QuestionId
+            from ..utils.form_rules import is_question_visible
+
+            answers_by_qid = {
+                a.QuestionId: a
                 for a in db.query(VisitAnswerModel)
                 .filter(VisitAnswerModel.VisitId == visit_id)
                 .all()
             }
             for q in required_qs:
-                if q.QuestionId not in answered_qids:
+                # Oculta por showIf → no se exige (igual que SurveyForm).
+                if q.QuestionId not in answers_by_qid and is_question_visible(q, answers_by_qid):
                     missing.append({"questionId": q.QuestionId, "label": q.Label, "formId": q.FormId})
 
     # Check mandatory steps from paso-a-paso (pasos 6, 10, 11)
