@@ -50,9 +50,12 @@ const BRAND_FAMILIES = ["Milenio", "Mill", "Melbourne", "Van Kiff", "Lebonn"];
 
 /** Cálculos derivados del canje de sueltos. Compartido por el form (render) y la validación
  *  del guardado, para que no diverjan. `llenos` = atados llenos que corresponde entregar. */
+/** Modalidad de canje → vacíos por cada lleno. 3+1 habilitado nov-2026 (PDVs de Ezequiel y Diego). */
+const CANJE_MODALIDADES: Record<string, number> = { "3+1": 3, "5+1": 5, "10+1": 10 };
+
 function computeCanje(formData: Record<string, unknown>) {
-  const modalidad = (formData.modalidad as string) || "10+1";
-  const divisor = modalidad === "5+1" ? 5 : 10;
+  const modalidad = (formData.modalidad as string) in CANJE_MODALIDADES ? (formData.modalidad as string) : "10+1";
+  const divisor = CANJE_MODALIDADES[modalidad];
   const cantidades = (formData.cantidades as Record<string, number>) || {};
   const entregados = (formData.entregados as Record<string, number>) || {};
   const totalVacios = Object.values(cantidades).reduce((s, v) => s + (v || 0), 0);
@@ -348,7 +351,7 @@ export function VisitActionsPage() {
   const renderCanjeForm = () => {
     const cigaretteProducts = ownProducts.filter((p) => p.Category?.toLowerCase() === "cigarrillos");
     const { modalidad, divisor, totalVacios, llenos, totalEntregados } = computeCanje(formData);
-    const step = divisor; // 5+1 suma de 5, 10+1 suma de 10
+    const step = divisor; // N+1 suma de a N
     const cantidades = (formData.cantidades as Record<string, number>) || {};
     const filledProducts = cigaretteProducts.filter((p) => p.Name in cantidades && cantidades[p.Name] !== undefined);
     const emptyProducts = cigaretteProducts.filter((p) => !(p.Name in cantidades) || cantidades[p.Name] === undefined);
@@ -363,7 +366,7 @@ export function VisitActionsPage() {
         <div>
           <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider mb-1.5">Modalidad activa</p>
           <div className="flex rounded-lg border border-border overflow-hidden">
-            {["5+1", "10+1"].map((m) => (
+            {Object.keys(CANJE_MODALIDADES).map((m) => (
               <button key={m} onClick={() => setFd("modalidad", m)} className={`flex-1 py-2.5 text-sm font-semibold transition-colors ${modalidad === m ? "bg-[#A48242] text-white" : "bg-background text-muted-foreground"}`}>{m}</button>
             ))}
           </div>
@@ -683,7 +686,8 @@ export function VisitActionsPage() {
     const details = { ...formData };
 
     if (type === "canje_sueltos") {
-      const { totalVacios, llenos, totalEntregados } = computeCanje(formData);
+      const { modalidad, totalVacios, llenos, totalEntregados } = computeCanje(formData);
+      details.modalidad = modalidad;
       if (!fd("negociacion")) { toast.error("Elegí el tipo de negociación"); return; }
       if (totalVacios <= 0) { toast.error("Cargá los atados vacíos recibidos"); return; }
       if (llenos <= 0) { toast.error("Los vacíos recibidos no alcanzan para un atado lleno"); return; }
@@ -691,7 +695,7 @@ export function VisitActionsPage() {
         toast.error(`Asigná los ${llenos} atados llenos a entregar (llevás ${totalEntregados})`);
         return;
       }
-      desc = `Canje ${fd("modalidad") || "5+1"} · ${totalVacios} vacíos · ${totalEntregados} llenos`;
+      desc = `Canje ${modalidad} · ${totalVacios} vacíos · ${totalEntregados} llenos`;
     } else if (type === "pop") {
       const placements = (formData.placements as PlacementRow[]) || [];
       const err = validatePlacements(placements);
