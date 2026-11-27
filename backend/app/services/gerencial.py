@@ -263,11 +263,18 @@ class Base:
             self.focus_owner.setdefault(pdv_id, self.route_user.get(route_id))
 
         # Usuarios: nombre, zona y nómina de TM Reps (rol vendedor, activos).
+        # Los activadores (flujo de visita corto) no son TM Reps: quedan fuera
+        # de la nómina aunque tengan rol vendedor o una ruta foco a su nombre.
         self.user_name: dict[int, str] = {}
         self.user_zone: dict[int, Optional[int]] = {}
-        for user_id, name, zone_id in db.query(User.UserId, User.DisplayName, User.ZoneId).all():
+        self.activadores: set[int] = set()
+        for user_id, name, zone_id, flow in db.query(
+            User.UserId, User.DisplayName, User.ZoneId, User.VisitFlow
+        ).all():
             self.user_name[user_id] = name
             self.user_zone[user_id] = zone_id
+            if flow == "short":
+                self.activadores.add(user_id)
         self.nomina: set[int] = {
             uid for (uid,) in (
                 db.query(UserRole.UserId)
@@ -276,7 +283,7 @@ class Base:
                 .filter(Role.Name == "vendedor", User.IsActive == True)  # noqa: E712
                 .all()
             )
-        }
+        } - self.activadores
 
     def route_zone(self, route_id: int) -> Optional[int]:
         """Zona de la ruta; si no la tiene cargada, la de su vendedor."""
@@ -301,8 +308,9 @@ class Base:
         return self.zone_names.get(zone_id, SIN_ZONA) if zone_id is not None else SIN_ZONA
 
     def rep_ids(self) -> set[int]:
-        """Nómina + cualquiera con una ruta foco vigente a su nombre."""
-        return self.nomina | {uid for uid in self.route_user.values() if uid is not None}
+        """Nómina + cualquiera con una ruta foco vigente a su nombre (sin activadores)."""
+        owners = {uid for uid in self.route_user.values() if uid is not None}
+        return self.nomina | (owners - self.activadores)
 
 
 # ---------------------------------------------------------------------------

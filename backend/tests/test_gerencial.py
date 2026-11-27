@@ -642,3 +642,18 @@ def test_equipo_trae_los_numeros_que_explican_cada_tarjeta(db, milenio):
     # La tarjeta se puede rehacer con lo que muestra el modal.
     assert cards["visitasPorDiaRep"] == round(cards["realizadas"] / (e["diasHabiles"] * cards["repsConVisitas"]), 1)
     assert cards["efectividadPct"] == round(100 * cards["efectivos"] / cards["visitados"], 1)
+
+
+def test_activadores_fuera_de_la_nomina(db):
+    """Flujo de visita corto = activador: no es TM Rep aunque tenga rol
+    vendedor y una ruta foco a su nombre."""
+    rep, activador = _rep(db), _rep(db)
+    activador.VisitFlow = "short"
+    _route(db, rep, [_pdv(db, rep)])
+    _route(db, activador, [_pdv(db, activador)])
+    db.flush()
+
+    base = G.Base(db)
+    assert rep.UserId in base.nomina and rep.UserId in base.rep_ids()
+    assert activador.UserId not in base.nomina
+    assert activador.UserId not in base.rep_ids()
