@@ -23,7 +23,8 @@ interface Props {
 /**
  * Selector de cadena / bandera. Usa el MISMO Select que canal y subcanal (Radix,
  * portaleado con z-[1100]: funciona dentro del modal de edición) y le suma un buscador
- * arriba que filtra las opciones por nombre o alias. Solo se elige de la lista: las
+ * arriba que filtra las opciones por nombre, alias o zona (comentario del subcanal de la
+ * cadena, que se muestra debajo de cada nombre). Solo se elige de la lista: las
  * cadenas se administran en Canales › Cadenas.
  */
 export function ChainSelect({ mode, options, value, onChange, current, disabled, id }: Props) {
@@ -74,7 +75,12 @@ export function ChainSelect({ mode, options, value, onChange, current, disabled,
             </SelectItem>
           )}
           {visible.map((c) => (
-            <SelectItem key={c.ChainId} value={String(c.ChainId)}>
+            <SelectItem
+              key={c.ChainId}
+              value={String(c.ChainId)}
+              description={c.SubChannelDescription || undefined}
+              textValue={c.Name}
+            >
               <span>{c.Name}</span>
             </SelectItem>
           ))}

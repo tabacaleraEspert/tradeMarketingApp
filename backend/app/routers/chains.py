@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from ..auth import require_role
 from ..database import get_db
-from ..models import PDV, Channel, User as UserModel
+from ..models import PDV, Channel, SubChannel, User as UserModel
 from ..models.chain import Chain as ChainModel
 from ..schemas.chain import ChainAdmin, ChainCreate, ChainMerge, ChainPublic, ChainUpdate
 from ..services import chains as svc
@@ -36,7 +36,7 @@ def _check_manager(db: Session, user_id: int | None) -> None:
 
 
 def _admin_rows(db: Session, chains: list[ChainModel]) -> list[ChainAdmin]:
-    """Enriquecido en 4 queries fijas (sin N+1)."""
+    """Enriquecido en 5 queries fijas (sin N+1)."""
     if not chains:
         return []
     ids = [c.ChainId for c in chains]
@@ -50,6 +50,7 @@ def _admin_rows(db: Session, chains: list[ChainModel]) -> list[ChainAdmin]:
     mgr_ids = {c.AccountManagerUserId for c in chains if c.AccountManagerUserId}
     mgr_names = dict(db.query(UserModel.UserId, UserModel.DisplayName).filter(
         UserModel.UserId.in_(mgr_ids)).all()) if mgr_ids else {}
+    canon = svc.canonical_subchannels_map(db, chains)
     out = []
     for c in chains:
         n = counts.get(c.ChainId, 0)
@@ -59,8 +60,26 @@ def _admin_rows(db: Session, chains: list[ChainModel]) -> list[ChainAdmin]:
         row.AccountManagerName = mgr_names.get(c.AccountManagerUserId)
         row.PdvCount = n
         row.EffectiveStoreCount = eff
-        row.SizeBucket = svc.BUCKET_LABELS[svc.size_bucket(eff)] if c.Kind == svc.KIND_CADENA else None
+        sc = canon.get(c.ChainId)
+        if sc is not None:
+            row.SubChannelId, row.SubChannelName, row.SubChannelDescription = sc.SubChannelId, sc.Name, sc.Description
         out.append(row)
+    return out
+
+
+def _rename_chain_subchannel(db: Session, c: ChainModel, old_name: str, old_canon) -> dict | None:
+    """Renombre de una cadena 'cadena': si su subcanal canónico se llamaba EXACTAMENTE
+    como la cadena (y no hay ya un subcanal con el nombre nuevo), se renombra con ella
+    — los PDVs no se mueven. Si era un alias, no se toca (el sync asegura el canónico)."""
+    if c.Kind != svc.KIND_CADENA or old_canon is None or svc.norm(old_name) == svc.norm(c.Name):
+        return None
+    if svc.norm(old_canon.Name) != svc.norm(old_name):
+        return None
+    if any(svc.norm(sc.Name) == svc.norm(c.Name) for sc in svc.chain_subchannels(db, c)):
+        return None
+    out = {"SubChannelId": old_canon.SubChannelId, "before": old_canon.Name, "after": c.Name}
+    old_canon.Name = c.Name
+    db.flush()
     return out
 
 
@@ -81,7 +100,15 @@ def list_chains(channel_id: int | None = None, kind: str | None = None, db: Sess
         q = q.filter(ChainModel.ChannelId == channel_id)
     if kind:
         q = q.filter(ChainModel.Kind == kind)
-    return q.order_by(ChainModel.Name).all()
+    chains = q.order_by(ChainModel.Name).all()
+    canon = svc.canonical_subchannels_map(db, chains)  # 1 query; nunca crea subcanales en un GET
+    out = []
+    for c in chains:
+        row = ChainPublic.model_validate(c)
+        sc = canon.get(c.ChainId)
+        row.SubChannelDescription = sc.Description if sc is not None else None
+        out.append(row)
+    return out
 
 
 @router.get("/all", response_model=list[ChainAdmin])
@@ -90,7 +117,7 @@ def list_all_chains(
     _user: UserModel = Depends(require_role("territory_manager")),
     db: Session = Depends(get_db),
 ):
-    """Todas (incl. inactivas) con conteo de PDVs, responsable y tamaño — gestión admin."""
+    """Todas (incl. inactivas) con conteo de PDVs, responsable y subcanal — gestión admin."""
     q = db.query(ChainModel)
     if channel_id is not None:
         q = q.filter(ChainModel.ChannelId == channel_id)
@@ -129,6 +156,8 @@ def create_chain(
         db.rollback()
         raise HTTPException(status_code=409, detail="Ya existe una cadena con ese nombre en ese canal")
     svc.audit(db, current_user, "Chain", c.ChainId, "CHAIN_CREATE", {"after": svc.chain_snapshot(c)})
+    if c.Kind == svc.KIND_CADENA:
+        svc.ensure_chain_subchannel(db, c, current_user)  # el subcanal del PDV es el nombre de la cadena
     _commit_or_409(db)
     db.refresh(c)
     return _admin_rows(db, [c])[0]
@@ -164,6 +193,7 @@ def update_chain(
     if dump.get("AccountManagerUserId") is not None and dump["AccountManagerUserId"] != c.AccountManagerUserId:
         _check_manager(db, dump["AccountManagerUserId"])
     before = svc.chain_snapshot(c)
+    old_canon = svc.chain_subchannels(db, c)[:1]
     for k, v in dump.items():
         setattr(c, k, v)
     try:
@@ -174,9 +204,18 @@ def update_chain(
     after = svc.chain_snapshot(c)
     if after != before:
         action = "CHAIN_DEACTIVATE" if before["IsActive"] and not after["IsActive"] else "CHAIN_UPDATE"
-        svc.audit(db, current_user, "Chain", c.ChainId, action, {"before": before, "after": after})
-        # StoreCount / Kind pueden mover el tamaño → re-derivar subcanal de sus PDVs
-        svc.sync_chain_bucket(db, c, current_user)
+        payload = {"before": before, "after": after}
+        renamed = _rename_chain_subchannel(db, c, before["Name"], old_canon[0] if old_canon else None)
+        if renamed:
+            payload["subchannelRenamed"] = renamed
+        svc.audit(db, current_user, "Chain", c.ChainId, action, payload)
+        if renamed:
+            svc.audit(db, current_user, "SubChannel", renamed["SubChannelId"], "SUBCHAN_RENAME", {
+                "before": {"Name": renamed["before"]}, "after": {"Name": renamed["after"]},
+                "ChainId": c.ChainId, "reason": "renombre de la cadena",
+            })
+        # Nombre / alias / Kind pueden cambiar cuál es el subcanal de la cadena
+        svc.sync_chain_subchannel(db, c, current_user)
     _commit_or_409(db)
     db.refresh(c)
     return _admin_rows(db, [c])[0]
@@ -188,7 +227,8 @@ def delete_chain(
     current_user: UserModel = Depends(require_role("territory_manager")),
     db: Session = Depends(get_db),
 ):
-    """Baja lógica. Los PDVs conservan su ChainId (histórico); deja de ofrecerse en el alta."""
+    """Baja lógica. Los PDVs conservan su ChainId y su subcanal (histórico); deja de
+    ofrecerse en el alta. El subcanal de la cadena no se toca."""
     c = _get_or_404(db, chain_id)
     if c.IsActive:
         before = svc.chain_snapshot(c)
@@ -206,7 +246,9 @@ def merge_chain(
     db: Session = Depends(get_db),
 ):
     """Fusiona la cadena {chain_id} (origen) DENTRO de TargetChainId: repunta sus PDVs,
-    desactiva el origen y guarda su nombre y alias como alias del destino."""
+    pasa los que estaban en el subcanal del origen al subcanal del destino (desactiva
+    los subcanales del origen que quedan sin PDVs), desactiva el origen y guarda su
+    nombre y alias como alias del destino."""
     src = _get_or_404(db, chain_id)
     if data.TargetChainId == chain_id:
         raise HTTPException(status_code=422, detail="No se puede fusionar una cadena con sí misma")
@@ -219,18 +261,42 @@ def merge_chain(
         raise HTTPException(status_code=422, detail="Solo se fusionan cadenas del mismo canal y tipo")
 
     before = {"source": svc.chain_snapshot(src), "target": svc.chain_snapshot(dst)}
+    # Subcanales ANTES de sumar los alias (después, los del origen matchearían al destino)
+    dst_sub_ids = {sc.SubChannelId for sc in svc.chain_subchannels(db, dst)}
+    src_sub_ids = [sc.SubChannelId for sc in svc.chain_subchannels(db, src) if sc.SubChannelId not in dst_sub_ids]
     pdv_ids = [r[0] for r in db.query(PDV.PdvId).filter(PDV.ChainId == src.ChainId).order_by(PDV.PdvId).all()]
+    moved_sub = 0
+    deactivated_subs: list[int] = []
     if pdv_ids:
         db.query(PDV).filter(PDV.ChainId == src.ChainId).update(
             {PDV.ChainId: dst.ChainId}, synchronize_session=False)
+    if src_sub_ids:
+        # Los PDVs que estaban en el subcanal del origen pasan al subcanal del destino
+        target_sc = svc.ensure_chain_subchannel(db, dst, current_user)
+        if pdv_ids:
+            moved_sub = (
+                db.query(PDV)
+                .filter(PDV.PdvId.in_(pdv_ids), PDV.SubChannelId.in_(src_sub_ids))
+                .update({PDV.SubChannelId: target_sc.SubChannelId}, synchronize_session=False)
+            )
+        still_used = {r[0] for r in db.query(PDV.SubChannelId).filter(PDV.SubChannelId.in_(src_sub_ids)).distinct()}
+        for sc in db.query(SubChannel).filter(SubChannel.SubChannelId.in_(src_sub_ids)).all():
+            if sc.SubChannelId not in still_used and sc.IsActive:
+                sc.IsActive = False
+                deactivated_subs.append(sc.SubChannelId)
+                svc.audit(db, current_user, "SubChannel", sc.SubChannelId, "SUBCHAN_DEACTIVATE", {
+                    "before": {"IsActive": True}, "after": {"IsActive": False},
+                    "reason": f"cadena '{src.Name}' fusionada en '{dst.Name}'",
+                })
     dst.Aliases = svc.add_alias(dst.Aliases, src.Name, src.Aliases or "")
     src.IsActive = False
     db.flush()
-    svc.sync_chain_bucket(db, dst, current_user)
+    svc.sync_chain_subchannel(db, dst, current_user)
     payload = {
         "sourceChainId": src.ChainId, "targetChainId": dst.ChainId, "before": before,
         "after": {"source": svc.chain_snapshot(src), "target": svc.chain_snapshot(dst)},
         "pdvCount": len(pdv_ids), "pdvIds": pdv_ids,
+        "subchannel": {"moved": moved_sub, "deactivated": deactivated_subs},
     }
     # Una fila por cadena: la fusión aparece en el historial de ambas.
     svc.audit(db, current_user, "Chain", src.ChainId, "CHAIN_MERGE", payload)

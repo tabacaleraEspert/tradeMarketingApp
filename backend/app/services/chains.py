@@ -3,10 +3,15 @@
 Dos ejes separados: Channel › SubChannel = formato del local; Chain = de quién es.
 Reglas (server-side):
   - PDV.ChainId exige cadena activa y chain.ChannelId == PDV.ChannelId.
-  - Kind='cadena': el SubChannelId se DERIVA del tamaño de la cadena (≤10 Chica,
-    11–30 Mediana, >30 Grande) buscando en el canal el subcanal que se llama
-    exactamente Chica/Mediana/Grande (se tolera un paréntesis: "Chica (menos de 10
-    PDVs)"; "Chicago Kiosco" NO cuenta). Si el canal no los tiene, se respeta el enviado.
+  - Kind='cadena': el subcanal del PDV ES el nombre de la cadena (subcanales "365",
+    "Open25", "Tomyshop"… del canal). chain_subchannels() = subcanales del canal cuyo
+    nombre normalizado coincide con el Name o con algún alias de la cadena; el
+    Description del subcanal guarda la referencia geográfica ("zona norte") con la que
+    el trade elige la cadena correcta. ensure_chain_subchannel() da el canónico (lo crea
+    si no existe) y sync_chain_subchannel() pone ahí a los PDVs de la cadena que estén
+    en otro subcanal o sin subcanal; los que ya están en cualquiera de los subcanales de
+    la cadena NO se mueven (Tomyshop vs Tommy's shop = geografía distinta).
+    Kind='bandera': el subcanal lo elige el usuario (formato del local), sin sync.
   - Un canal con cadenas 'cadena' activas exige ChainId en el alta (lo exige el
     FRONT; ver la regla siguiente).
   - El ALTA de PDV nunca se rechaza por clasificación (subcanal de otro canal, cadena
@@ -19,7 +24,7 @@ Reglas (server-side):
     entrantes (stale_classification_guard) — si no, un form viejo deshace la migración.
   - Clientes viejos (PWA cacheada / cola offline) NO mandan la clave ChainId: nunca
     se les rechaza el alta (se perdería dato de campo). Se intenta deducir la cadena
-    del subcanal legacy (cuando el subcanal ERA el nombre de la cadena) y, si no,
+    del subcanal (el subcanal ES el nombre de la cadena o un alias) y, si no,
     el PDV entra sin cadena y queda auditado como PDV_CHAIN_PENDING (filtro
     "missing_chain" de Gestión PDV). El front nuevo hace lo mismo cuando no conoce
     las cadenas del canal (cache offline viejo): omite la clave.
@@ -41,23 +46,6 @@ from ..models.chain import Chain
 
 KIND_CADENA = "cadena"
 KIND_BANDERA = "bandera"
-
-# (prefijo normalizado del subcanal, tope inclusive de locales) — None = sin tope
-SIZE_BUCKETS: tuple[tuple[str, int | None], ...] = (("chica", 10), ("mediana", 30), ("grande", None))
-BUCKET_LABELS = {"chica": "Chica", "mediana": "Mediana", "grande": "Grande"}
-
-
-_BUCKET_RE = re.compile(r"^(chica|mediana|grande)(\s*\(|$)")
-
-
-def bucket_key(name: str | None) -> str | None:
-    """'chica' | 'mediana' | 'grande' si el nombre del subcanal ES un escalón de tamaño
-    ("Chica", "Mediana (11 a 30 PDVs)"); None para cualquier otro ("Chicago Kiosco",
-    "Grande Almacen"). Misma regla en scripts/migrate_chains_20261119.py."""
-    s = unicodedata.normalize("NFKD", str(name or "")).encode("ascii", "ignore").decode().lower()
-    m = _BUCKET_RE.match(" ".join(s.split()))
-    return m.group(1) if m else None
-
 
 def norm(s: str | None) -> str:
     """Clave de comparación: sin tildes, minúsculas, solo alfanumérico."""
@@ -83,14 +71,6 @@ def add_alias(aliases: str | None, *new: str) -> str | None:
         out.pop()
         joined = ", ".join(out)
     return joined or None
-
-
-def size_bucket(store_count: int) -> str:
-    """'chica' | 'mediana' | 'grande' según cantidad de locales."""
-    for key, top in SIZE_BUCKETS:
-        if top is None or store_count <= top:
-            return key
-    return SIZE_BUCKETS[-1][0]
 
 
 def audit(db: Session, user, entity: str, entity_id: int, action: str, payload: dict) -> None:
@@ -119,47 +99,97 @@ def pdv_count(db: Session, chain_id: int) -> int:
     )
 
 
-def effective_store_count(db: Session, chain: Chain) -> int:
-    return chain.StoreCount if chain.StoreCount is not None else pdv_count(db, chain.ChainId)
+def _chain_keys(chain: Chain) -> tuple[str, set[str]]:
+    """(norm(Name), {norm(alias)…}) — claves con las que un subcanal "es" la cadena."""
+    name_key = norm(chain.Name)
+    return name_key, {k for k in (norm(a) for a in split_aliases(chain.Aliases)) if k} - {name_key}
 
 
-def bucket_subchannels(db: Session, channel_id: int) -> dict[str, int]:
-    """{'chica': SubChannelId, ...} de los subcanales de tamaño del canal (activos primero)."""
-    rows = (
-        db.query(SubChannel)
-        .filter(SubChannel.ChannelId == channel_id)
-        .order_by(SubChannel.IsActive.desc(), SubChannel.SubChannelId)
-        .all()
-    )
-    out: dict[str, int] = {}
-    for sc in rows:
-        key = bucket_key(sc.Name)
-        if key and key not in out:
-            out[key] = sc.SubChannelId
+def _match_rank(sc: SubChannel, name_key: str, alias_keys: set[str]) -> tuple[int, int] | None:
+    """Orden de preferencia del subcanal como canónico (None = no es de la cadena):
+    nombre exacto activo < alias activo < nombre exacto inactivo < alias inactivo."""
+    k = norm(sc.Name)
+    if not k:
+        return None
+    if k == name_key:
+        base = 0
+    elif k in alias_keys:
+        base = 1
+    else:
+        return None
+    return (base if sc.IsActive else base + 2, sc.SubChannelId)
+
+
+def chain_subchannels(db: Session, chain: Chain) -> list[SubChannel]:
+    """Subcanales del canal de la cadena que la representan (Name o alias, normalizado),
+    ordenados del más al menos canónico. [] para banderas."""
+    if chain.Kind != KIND_CADENA:
+        return []
+    name_key, alias_keys = _chain_keys(chain)
+    rows = db.query(SubChannel).filter(SubChannel.ChannelId == chain.ChannelId).all()
+    ranked = [(r, sc) for sc in rows if (r := _match_rank(sc, name_key, alias_keys)) is not None]
+    return [sc for _r, sc in sorted(ranked, key=lambda t: t[0])]
+
+
+def canonical_subchannels_map(db: Session, chains: list[Chain]) -> dict[int, SubChannel]:
+    """{ChainId: subcanal canónico EXISTENTE} en una sola query (listados; no crea nada)."""
+    cadenas = [c for c in chains if c.Kind == KIND_CADENA]
+    if not cadenas:
+        return {}
+    by_channel: dict[int, list[SubChannel]] = {}
+    for sc in db.query(SubChannel).filter(SubChannel.ChannelId.in_({c.ChannelId for c in cadenas})).all():
+        by_channel.setdefault(sc.ChannelId, []).append(sc)
+    out: dict[int, SubChannel] = {}
+    for c in cadenas:
+        name_key, alias_keys = _chain_keys(c)
+        ranked = [(r, sc) for sc in by_channel.get(c.ChannelId, [])
+                  if (r := _match_rank(sc, name_key, alias_keys)) is not None]
+        if ranked:
+            out[c.ChainId] = min(ranked, key=lambda t: t[0])[1]
     return out
 
 
-def bucket_subchannel_id(db: Session, chain: Chain) -> int | None:
-    """Subcanal de tamaño que le corresponde a la cadena; None si no aplica o no existe."""
+def ensure_chain_subchannel(db: Session, chain: Chain, user=None) -> SubChannel:
+    """Subcanal canónico de una cadena Kind='cadena': nombre exacto, si no el primer
+    alias, si no uno inactivo (se reactiva); si no hay ninguno se CREA con el Name de
+    la cadena. Hace flush (el id queda disponible). Alta/reactivación quedan auditadas."""
+    subs = chain_subchannels(db, chain)
+    if subs:
+        sc = subs[0]
+        if not sc.IsActive:
+            sc.IsActive = True
+            db.flush()
+            audit(db, user, "SubChannel", sc.SubChannelId, "SUBCHAN_ACTIVATE", {
+                "before": {"IsActive": False}, "after": {"IsActive": True},
+                "ChainId": chain.ChainId, "reason": "subcanal de la cadena",
+            })
+        return sc
+    sc = SubChannel(ChannelId=chain.ChannelId, Name=chain.Name, IsActive=True)
+    db.add(sc)
+    db.flush()
+    audit(db, user, "SubChannel", sc.SubChannelId, "SUBCHAN_CREATE", {
+        "after": {"ChannelId": sc.ChannelId, "Name": sc.Name, "IsActive": True},
+        "ChainId": chain.ChainId, "reason": "subcanal de la cadena",
+    })
+    return sc
+
+
+def sync_chain_subchannel(db: Session, chain: Chain, user=None) -> int:
+    """Pone en el subcanal canónico a los PDVs de la cadena que están en un subcanal
+    ajeno o sin subcanal. Los que ya están en CUALQUIER subcanal de la cadena (nombre o
+    alias) quedan como están. No-op para banderas. Devuelve filas tocadas."""
     if chain.Kind != KIND_CADENA:
-        return None
-    return bucket_subchannels(db, chain.ChannelId).get(size_bucket(effective_store_count(db, chain)))
-
-
-def sync_chain_bucket(db: Session, chain: Chain, user=None) -> int:
-    """Alinea el SubChannelId de TODOS los PDVs de la cadena con su tamaño actual.
-    Se llama después de cada alta/cambio que pueda mover el tamaño. Devuelve filas tocadas."""
-    target = bucket_subchannel_id(db, chain)
-    if target is None:
         return 0
+    target = ensure_chain_subchannel(db, chain, user)
+    own_ids = [sc.SubChannelId for sc in chain_subchannels(db, chain)]
     n = (
         db.query(PDV)
-        .filter(PDV.ChainId == chain.ChainId, (PDV.SubChannelId != target) | PDV.SubChannelId.is_(None))
-        .update({PDV.SubChannelId: target}, synchronize_session=False)
+        .filter(PDV.ChainId == chain.ChainId, PDV.SubChannelId.notin_(own_ids) | PDV.SubChannelId.is_(None))
+        .update({PDV.SubChannelId: target.SubChannelId}, synchronize_session=False)
     )
-    if n > 1:  # 1 = el propio PDV que se está guardando; >1 = cambió el tamaño de la cadena
-        audit(db, user, "Chain", chain.ChainId, "CHAIN_REBUCKET", {
-            "SubChannelId": target, "bucket": size_bucket(effective_store_count(db, chain)), "pdvs": n,
+    if n > 1:  # 1 = el propio PDV que se está guardando; >1 = reubicación masiva
+        audit(db, user, "Chain", chain.ChainId, "CHAIN_RESUBCHANNEL", {
+            "SubChannelId": target.SubChannelId, "SubChannelName": target.Name, "pdvs": n,
         })
     return n
 

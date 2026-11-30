@@ -604,8 +604,8 @@ def create_pdv(data: PdvCreate, current_user: UserModel = Depends(get_current_us
     db.flush()
 
     if chain is not None:
-        # Kind='cadena' → subcanal derivado del tamaño (incluye a este PDV en el conteo)
-        chain_svc.sync_chain_bucket(db, chain, current_user)
+        # Kind='cadena' → el subcanal es el de la cadena (su nombre); bandera: no-op
+        chain_svc.sync_chain_subchannel(db, chain, current_user)
         chain_svc.audit(db, current_user, "PDV", pdv.PdvId, "PDV_CHAIN_CHANGE", {
             "before": {"ChainId": None}, "after": {"ChainId": chain.ChainId, "ChainName": chain.Name},
             "source": ("alta" if data.ChainId == chain.ChainId
@@ -737,14 +737,10 @@ def update_pdv(
             "ChannelId": {"before": old_class[0], "after": pdv.ChannelId},
         })
     if chain is not None:
+        # Kind='cadena': un subcanal ajeno (o vacío) vuelve al de la cadena; uno de sus
+        # subcanales (nombre o alias, p.ej. Tomyshop / Tommy's shop) se respeta.
         db.flush()
-        chain_svc.sync_chain_bucket(db, chain, current_user)
-    if old_class[2] and old_class[2] != pdv.ChainId:
-        # La cadena anterior perdió un local: su tamaño puede haber bajado de escalón
-        prev = db.query(ChainModel).filter(ChainModel.ChainId == old_class[2]).first()
-        if prev is not None:
-            db.flush()
-            chain_svc.sync_chain_bucket(db, prev, current_user)
+        chain_svc.sync_chain_subchannel(db, chain, current_user)
 
     # Auto-derive Category when MonthlyVolume changes
     if "MonthlyVolume" in dump:

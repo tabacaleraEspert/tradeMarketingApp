@@ -187,8 +187,9 @@ export function ChainsSection({ channels }: { channels: Channel[] }) {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <p className="text-sm text-muted-foreground max-w-2xl">
           La cadena dice <strong>de quién es</strong> el PDV; el canal dice qué formato tiene. En los canales con
-          cadenas el vendedor la elige de esta lista al dar de alta el PDV, y el subcanal (Chica / Mediana / Grande)
-          sale solo de la cantidad de locales.
+          cadenas el vendedor la elige de esta lista al dar de alta el PDV, y el subcanal del PDV es el nombre de
+          la cadena. El comentario de ese subcanal (la zona, p. ej. “zona norte”) se muestra al elegirla; se edita en
+          Subcanales.
         </p>
         <Button onClick={openCreate} className="gap-2" data-testid="chain-new">
           <Plus size={18} />
@@ -256,7 +257,7 @@ export function ChainsSection({ channels }: { channels: Channel[] }) {
                   <th className="py-2 pr-3 font-medium">Canal</th>
                   <th className="py-2 pr-3 font-medium text-right">PDVs en la app</th>
                   <th className="py-2 pr-3 font-medium text-right">Locales reales</th>
-                  <th className="py-2 pr-3 font-medium">Tamaño</th>
+                  <th className="py-2 pr-3 font-medium">Subcanal · zona</th>
                   <th className="py-2 pr-3 font-medium">Key account</th>
                   <th className="py-2 pr-3 font-medium">Responsable</th>
                   <th className="py-2 font-medium text-right">Acciones</th>
@@ -282,7 +283,18 @@ export function ChainsSection({ channels }: { channels: Channel[] }) {
                     <td className="py-2.5 pr-3 text-right tabular-nums">
                       {c.StoreCount != null ? c.StoreCount : <span className="text-muted-foreground" title="Sin cargar: se usa la cantidad de PDVs de la app">—</span>}
                     </td>
-                    <td className="py-2.5 pr-3">{c.SizeBucket ?? <span className="text-muted-foreground">—</span>}</td>
+                    <td className="py-2.5 pr-3">
+                      {c.SubChannelName ? (
+                        <>
+                          <span>{c.SubChannelName}</span>
+                          {c.SubChannelDescription && (
+                            <p className="text-xs text-muted-foreground mt-0.5">{c.SubChannelDescription}</p>
+                          )}
+                        </>
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
+                    </td>
                     <td className="py-2.5 pr-3">
                       <Switch
                         checked={c.IsKeyAccount}
@@ -429,7 +441,7 @@ export function ChainsSection({ channels }: { channels: Channel[] }) {
                 placeholder="Vacío = PDVs de la app"
                 data-testid="chain-storecount"
               />
-              <p className="text-xs text-muted-foreground mt-1">Define el tamaño: hasta 10 Chica · 11 a 30 Mediana · más de 30 Grande.</p>
+              <p className="text-xs text-muted-foreground mt-1">Dato informativo (cuántos locales tiene la cadena en total).</p>
             </div>
           </div>
           <div>

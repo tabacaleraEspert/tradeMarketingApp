@@ -103,7 +103,8 @@ EXPECTED_IDS = {
 }
 
 # Subcanales de tamaño (se crean si faltan). Se reconocen SOLO por estos tres nombres
-# (se tolera el paréntesis): misma regla que app/services/chains.py bucket_key().
+# (se tolera el paréntesis). Histórico: el server ya no deriva el subcanal del tamaño
+# (desde 2026-11-27 el subcanal de una cadena es su nombre, app/services/chains.py).
 BUCKET_SUBCHANNELS = {
     "chica": "Chica (menos de 10 PDVs)",
     "mediana": "Mediana (11 a 30 PDVs)",

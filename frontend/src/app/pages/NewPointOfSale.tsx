@@ -280,7 +280,7 @@ export function NewPointOfSale() {
         Address: formData.address.trim(),
         ChannelId: Number(formData.channelId),
         // SubChannelId / ChainId según el canal (ver lib/chains.ts): con cadena el
-        // subcanal lo deriva el server; sin cadenas conocidas la clave ChainId no viaja.
+        // subcanal es el de la cadena (lo pone el server); sin cadenas conocidas la clave ChainId no viaja.
         ...chainCreateFields(chainField.mode, formData.chainId, formData.subChannelId),
         ZoneId: currentUser.zoneId ?? undefined,
         Lat: formData.lat ?? undefined,

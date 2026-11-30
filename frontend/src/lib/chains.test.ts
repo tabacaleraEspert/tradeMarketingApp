@@ -54,6 +54,12 @@ describe("filterChains", () => {
     expect(filterChains(opts, "  ")).toHaveLength(4);
     expect(filterChains(opts, "zzz")).toEqual([]);
   });
+  it("busca también por la zona (comentario del subcanal de la cadena)", () => {
+    const withZone = opts.map((c) => (c.Name === "365" ? { ...c, SubChannelDescription: "Zona Norte · Pilar" } : c));
+    expect(filterChains(withZone, "zona norte").map((c) => c.Name)).toEqual(["365"]);
+    expect(filterChains(withZone, "pilar").map((c) => c.Name)).toEqual(["365"]);
+    expect(filterChains(opts, "pilar")).toEqual([]);
+  });
   it("normalizeChainText", () => {
     expect(normalizeChainText("  Tommy's   SHÓP ")).toBe("tommy s shop");
     expect(normalizeChainText(null)).toBe("");

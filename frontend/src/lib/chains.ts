@@ -5,7 +5,8 @@
  *
  * Reglas (las valida el server; acá solo se decide qué mostrar y qué mandar):
  *  - Canal con cadenas de tipo "cadena" activas → "Cadena" obligatoria y el subcanal se
- *    oculta (lo deriva el server del tamaño de la cadena).
+ *    oculta: la cadena ES el subcanal (el server pone el subcanal con su nombre; el
+ *    comentario de ese subcanal — la zona — se muestra en el selector).
  *  - Canal con "banderas" (estaciones de servicio) → "Bandera" opcional, salvo que el
  *    subcanal elegido sea "Independiente".
  *  - Los vendedores solo ELIGEN de la lista; las cadenas se crean en Canales › Cadenas.
@@ -45,13 +46,13 @@ export function chainFieldFor(
   return { mode: "none", options: [] };
 }
 
-/** Filtra por nombre o alias (contains, sin tildes / mayúsculas / signos). */
+/** Filtra por nombre, alias o comentario/zona del subcanal (contains, sin tildes / mayúsculas / signos). */
 export function filterChains(chains: Chain[], query: string): Chain[] {
   const q = normalizeChainText(query);
   if (!q) return chains;
   const qTight = q.replace(/ /g, "");
   return chains.filter((c) => {
-    const hay = [c.Name, ...(c.Aliases ?? "").split(",")].map(normalizeChainText);
+    const hay = [c.Name, ...(c.Aliases ?? "").split(","), c.SubChannelDescription ?? ""].map(normalizeChainText);
     return hay.some((h) => h.includes(q) || h.replace(/ /g, "").includes(qTight));
   });
 }
@@ -76,7 +77,7 @@ export function chainSelectionError(
  * conoce cadenas para el canal (cache offline anterior a que existieran) NO se manda la
  * clave: el server trata ese alta en modo tolerante y nunca la rechaza — un 422 en una
  * operación de la cola offline dejaría el PDV trabado en el teléfono.
- * En modo "cadena" el subcanal no se manda (lo deriva el server).
+ * En modo "cadena" el subcanal no se manda (el server usa el de la cadena).
  */
 export function chainCreateFields(
   mode: ChainMode,
@@ -108,8 +109,8 @@ const idOrNull = (v: number | "" | null | undefined): number | null => (v ? Numb
  * cuya cadena está inactiva (no aparece en el selector) la perdería al editar otra cosa.
  *
  *  - ChannelId: solo si cambió.
- *  - SubChannelId: solo si cambió (o cambió el canal). Nunca en modo "cadena": lo deriva
- *    el server del tamaño de la cadena.
+ *  - SubChannelId: solo si cambió (o cambió el canal). Nunca en modo "cadena": el
+ *    subcanal es el de la cadena (lo pone el server).
  *  - ChainId: solo si cambió. Si cambia el canal viaja SIEMPRE (número o null): es la
  *    señal de "cambio deliberado" que el server exige para sacar un PDV de su cadena.
  *    Pasar a un subcanal sin bandera ("Independiente") la limpia.

@@ -1,5 +1,5 @@
-"""Cadenas / banderas: ABM, reglas de PDV (canal, obligatoriedad, tamaño → subcanal,
-subcanal ∈ canal), fusión, filtros de Gestión y auditoría.
+"""Cadenas / banderas: ABM, reglas de PDV (canal, obligatoriedad, subcanal = nombre de
+la cadena, subcanal ∈ canal), fusión, filtros de Gestión y auditoría.
 
 El fixture `client` es admin. La DB es compartida entre archivos: cada test crea
 su propio canal/zona.
@@ -50,15 +50,21 @@ def _user_token(db, role_name):
     return u, {"Authorization": f"Bearer {create_access_token(subject=u.UserId, role=role_name)}"}
 
 
-def _channel(client, with_buckets=True):
+def _channel(client):
     ch = client.post("/channels", json={"Name": f"Cadenas_{_uid()}"}).json()
-    subs = {}
-    if with_buckets:
-        for n in ("Chica (menos de 10 PDVs)", "Mediana (11 a 30 PDVs)", "Grande (más de 30 PDVs)"):
-            r = client.post("/subchannels", json={"ChannelId": ch["ChannelId"], "Name": n})
-            assert r.status_code == 201, r.text
-            subs[n.split()[0].lower()] = r.json()["SubChannelId"]
-    return ch["ChannelId"], subs
+    return ch["ChannelId"], {}
+
+
+def _sub(client, channel_id, name, description=None):
+    r = client.post("/subchannels", json={"ChannelId": channel_id, "Name": name, "Description": description})
+    assert r.status_code == 201, r.text
+    return r.json()["SubChannelId"]
+
+
+def _subs_of(db, channel_id):
+    from app.models import SubChannel
+    db.expire_all()
+    return {s.Name: s for s in db.query(SubChannel).filter(SubChannel.ChannelId == channel_id).all()}
 
 
 def _chain(client, channel_id, name=None, **kw):
@@ -82,13 +88,6 @@ def _audits(db, entity, entity_id, action=None):
 
 # ── funciones puras ──────────────────────────────────────────────────
 
-@pytest.mark.parametrize("n,expected", [
-    (0, "chica"), (1, "chica"), (10, "chica"), (11, "mediana"), (30, "mediana"), (31, "grande"), (282, "grande"),
-])
-def test_size_bucket_thresholds(n, expected):
-    assert svc.size_bucket(n) == expected
-
-
 def test_add_alias_dedupes_normalized():
     assert svc.add_alias("Tommy's shop", "TOMMYS SHOP", "Tomyshop") == "Tommy's shop, Tomyshop"
     assert svc.add_alias(None, "") is None
@@ -101,13 +100,14 @@ def test_chain_crud_and_audit(client, db, admin_user):
     c = _chain(client, ch_id, "Open 25", StoreCount=282, Aliases=" open25 , Open25,  OPEN 25 hs ")
     assert c["Kind"] == "cadena" and c["IsKeyAccount"] is False and c["IsActive"] is True
     assert c["Aliases"] == "open25, OPEN 25 hs"
-    assert c["PdvCount"] == 0 and c["EffectiveStoreCount"] == 282 and c["SizeBucket"] == "Grande"
+    assert c["PdvCount"] == 0 and c["EffectiveStoreCount"] == 282
+    assert c["SubChannelName"] == "Open 25" and c["SubChannelId"] and "SizeBucket" not in c
 
     # nombre único por canal (insensible a mayúsculas / espacios)
     r = client.post("/chains", json={"Name": "open 25", "ChannelId": ch_id})
     assert r.status_code == 409, r.text
     # …pero el mismo nombre en otro canal sí
-    other_ch, _ = _channel(client, with_buckets=False)
+    other_ch, _ = _channel(client)
     assert client.post("/chains", json={"Name": "Open 25", "ChannelId": other_ch}).status_code == 201
 
     mgr, _h = _user_token(db, "territory_manager")
@@ -117,7 +117,6 @@ def test_chain_crud_and_audit(client, db, admin_user):
     # null explícito limpia el responsable y el StoreCount
     r = client.patch(f"/chains/{c['ChainId']}", json={"AccountManagerUserId": None, "StoreCount": None})
     assert r.json()["AccountManagerUserId"] is None and r.json()["StoreCount"] is None
-    assert r.json()["SizeBucket"] == "Chica"  # cae al conteo de PDVs de la app (0)
 
     assert client.patch(f"/chains/{c['ChainId']}", json={"AccountManagerUserId": 99999999}).status_code == 422
     assert client.post("/chains", json={"Name": "x", "ChannelId": 99999999}).status_code == 422
@@ -131,6 +130,8 @@ def test_chain_crud_and_audit(client, db, admin_user):
     row = next(x for x in client.get("/chains/all", params={"channel_id": ch_id}).json() if x["ChainId"] == c["ChainId"])
     assert row["IsActive"] is False
 
+    sc_ev = _audits(db, "SubChannel", c["SubChannelId"], "SUBCHAN_CREATE")
+    assert len(sc_ev) == 1 and sc_ev[0].UserId == admin_user.UserId
     actions = [a.Action for a in _audits(db, "Chain", c["ChainId"])]
     assert actions == ["CHAIN_CREATE", "CHAIN_UPDATE", "CHAIN_UPDATE", "CHAIN_DEACTIVATE"]
     first = _audits(db, "Chain", c["ChainId"], "CHAIN_UPDATE")[0]
@@ -151,7 +152,8 @@ def test_chain_write_permissions(client, db):
         r = anon.get("/chains", headers=vend, params={"channel_id": ch_id})
         assert r.status_code == 200 and r.json()
         # …sin responsable de cuenta ni cantidades (L1)
-        assert set(r.json()[0]) == {"ChainId", "Name", "ChannelId", "Kind", "IsKeyAccount", "Aliases", "IsActive"}
+        assert set(r.json()[0]) == {"ChainId", "Name", "ChannelId", "Kind", "IsKeyAccount", "Aliases", "IsActive",
+                                    "SubChannelDescription"}
         assert anon.get("/chains/all", headers=vend).status_code == 403
         assert anon.get(f"/chains/{c['ChainId']}", headers=vend).status_code == 403
         assert anon.get("/chains/all", headers=tm).status_code == 200
@@ -167,11 +169,11 @@ def test_chain_write_permissions(client, db):
 
 # ── Reglas de PDV ────────────────────────────────────────────────────
 
-def test_pdv_chain_required_on_create_and_bucket_derivation(client, db):
-    ch_id, subs = _channel(client)
-    small = _chain(client, ch_id, StoreCount=4)
-    mid = _chain(client, ch_id, StoreCount=24)
-    big = _chain(client, ch_id, StoreCount=109, IsKeyAccount=True)
+def test_pdv_chain_required_on_create_and_subchannel_is_chain_name(client, db):
+    ch_id, _ = _channel(client)
+    other_sc = _sub(client, ch_id, "Formato suelto")
+    small = _chain(client, ch_id)
+    big = _chain(client, ch_id, IsKeyAccount=True)
 
     # ChainId: null explícito en canal con cadenas: el ALTA no se rechaza (cola offline),
     # entra sin cadena, pendiente y auditada
@@ -181,43 +183,115 @@ def test_pdv_chain_required_on_create_and_bucket_derivation(client, db):
     ev = _audits(db, "PDV", r.json()["PdvId"], "PDV_CHAIN_PENDING")
     assert len(ev) == 1 and json.loads(ev[0].PayloadJson)["chainSent"] is True
 
-    for chain, bucket in ((small, "chica"), (mid, "mediana"), (big, "grande")):
-        # el subcanal enviado se ignora: se deriva del tamaño
-        p = _pdv(client, ch_id, ChainId=chain["ChainId"], SubChannelId=subs["chica"])
-        assert p["ChainId"] == chain["ChainId"] and p["ChainName"] == chain["Name"]
-        assert p["ChainKind"] == "cadena"
-        assert p["SubChannelId"] == subs[bucket], bucket
-        assert p["IsKeyAccount"] is (chain is big)
-        a = _audits(db, "PDV", p["PdvId"], "PDV_CHAIN_CHANGE")
-        assert len(a) == 1 and json.loads(a[0].PayloadJson)["after"]["ChainId"] == chain["ChainId"]
+    for chain in (small, big):
+        # sin subcanal (front nuevo) o con uno ajeno a la cadena → el de la cadena
+        for sent in (None, other_sc):
+            p = _pdv(client, ch_id, ChainId=chain["ChainId"], **({"SubChannelId": sent} if sent else {}))
+            assert p["ChainId"] == chain["ChainId"] and p["ChainName"] == chain["Name"]
+            assert p["ChainKind"] == "cadena"
+            assert p["SubChannelId"] == chain["SubChannelId"]
+            assert p["IsKeyAccount"] is (chain is big)
+            a = _audits(db, "PDV", p["PdvId"], "PDV_CHAIN_CHANGE")
+            assert len(a) == 1 and json.loads(a[0].PayloadJson)["after"]["ChainId"] == chain["ChainId"]
+    assert _subs_of(db, ch_id)[big["Name"]].SubChannelId == big["SubChannelId"]
 
     # detalle y lista exponen lo mismo
     d = client.get(f"/pdvs/{p['PdvId']}").json()
     assert (d["ChainName"], d["ChainKind"], d["IsKeyAccount"]) == (big["Name"], "cadena", True)
 
 
-def test_bucket_falls_back_to_app_pdv_count_and_rebuckets(client, db):
-    ch_id, subs = _channel(client)
-    chain = _chain(client, ch_id)  # StoreCount NULL → cuenta PDVs de la app
-    pdvs = [_pdv(client, ch_id, ChainId=chain["ChainId"]) for _ in range(10)]
-    assert all(p["SubChannelId"] == subs["chica"] for p in pdvs)
-    # el PDV 11 cruza a Mediana y arrastra a los 10 anteriores
-    p11 = _pdv(client, ch_id, ChainId=chain["ChainId"])
-    assert p11["SubChannelId"] == subs["mediana"]
-    assert client.get(f"/pdvs/{pdvs[0]['PdvId']}").json()["SubChannelId"] == subs["mediana"]
-    assert len(_audits(db, "Chain", chain["ChainId"], "CHAIN_REBUCKET")) == 1
-    # cargar el StoreCount real re-deriva todos
-    r = client.patch(f"/chains/{chain['ChainId']}", json={"StoreCount": 80})
-    assert r.json()["SizeBucket"] == "Grande"
-    assert client.get(f"/pdvs/{pdvs[3]['PdvId']}").json()["SubChannelId"] == subs["grande"]
+def test_create_chain_reuses_existing_subchannel_by_name_or_alias(client, db):
+    ch_id, _ = _channel(client)
+    open25 = _sub(client, ch_id, "Open25", "CABA centro")
+    tomy = _sub(client, ch_id, "Tomyshop", "zona norte")
+    tommys = _sub(client, ch_id, "Tommy's shop", "zona sur")
+    c = _chain(client, ch_id, "Open 25")  # matchea por norm()
+    assert c["SubChannelId"] == open25 and c["SubChannelDescription"] == "CABA centro"
+    t = _chain(client, ch_id, "Tommy Shop", Aliases="Tomyshop, Tommy's shop")
+    assert t["SubChannelId"] == tomy  # sin subcanal con el nombre exacto: primer alias activo
+    assert set(_subs_of(db, ch_id)) == {"Open25", "Tomyshop", "Tommy's shop"}  # no creó nada
+    s = SessionLocal()
+    from app.models.chain import Chain
+    ids = [sc.SubChannelId for sc in svc.chain_subchannels(s, s.get(Chain, t["ChainId"]))]
+    assert ids == [tomy, tommys]
+    s.close()
+    # una bandera no crea subcanal
+    yp = _chain(client, ch_id, "YPF", Kind="bandera")
+    assert yp["SubChannelId"] is None and "YPF" not in _subs_of(db, ch_id)
 
 
-def test_channel_without_bucket_subchannels_keeps_sent_subchannel(client):
-    ch_id, _ = _channel(client, with_buckets=False)
-    sc = client.post("/subchannels", json={"ChannelId": ch_id, "Name": "Formato X"}).json()
+def test_get_chains_returns_subchannel_description(client, db):
+    ch_id, _ = _channel(client)
+    _sub(client, ch_id, "365", "microcentro y Palermo")
+    c365 = _chain(client, ch_id, "365")
+    plain = _chain(client, ch_id, "Sin nota")
+    rows = {r["ChainId"]: r for r in client.get("/chains", params={"channel_id": ch_id}).json()}
+    assert rows[c365["ChainId"]]["SubChannelDescription"] == "microcentro y Palermo"
+    assert rows[plain["ChainId"]]["SubChannelDescription"] is None
+    admin = {r["ChainId"]: r for r in client.get("/chains/all", params={"channel_id": ch_id}).json()}
+    assert admin[c365["ChainId"]]["SubChannelDescription"] == "microcentro y Palermo"
+    # el GET no crea subcanales: una cadena sin subcanal (dato previo) sigue sin él
+    from app.models import SubChannel
+    s = SessionLocal()
+    s.query(SubChannel).filter(SubChannel.SubChannelId == plain["SubChannelId"]).delete()
+    s.commit()
+    s.close()
+    before = len(_subs_of(db, ch_id))
+    rows = {r["ChainId"]: r for r in client.get("/chains", params={"channel_id": ch_id}).json()}
+    assert rows[plain["ChainId"]]["SubChannelDescription"] is None
+    assert len(_subs_of(db, ch_id)) == before
+
+
+def test_alias_subchannel_survives_sync(client, db):
+    """Tomyshop vs Tommy's shop = geografía: un PDV en el subcanal alias no se mueve."""
+    ch_id, _ = _channel(client)
+    _sub(client, ch_id, "Tomyshop", "zona norte")
+    sur = _sub(client, ch_id, "Tommy's shop", "zona sur")
+    chain = _chain(client, ch_id, "Tommy Shop", Aliases="Tomyshop, Tommy's shop")
+    p_sur = _pdv(client, ch_id, ChainId=chain["ChainId"], SubChannelId=sur)
+    assert p_sur["SubChannelId"] == sur
+    # otros PDVs de la cadena (que disparan el sync) no lo arrastran
+    p2 = _pdv(client, ch_id, ChainId=chain["ChainId"])
+    assert p2["SubChannelId"] == chain["SubChannelId"] != sur
+    assert client.get(f"/pdvs/{p_sur['PdvId']}").json()["SubChannelId"] == sur
+    # editar otra cosa de la cadena (re-sync) tampoco
+    assert client.patch(f"/chains/{chain['ChainId']}", json={"IsKeyAccount": True}).status_code == 200
+    assert client.get(f"/pdvs/{p_sur['PdvId']}").json()["SubChannelId"] == sur
+    # se puede mover entre subcanales de la propia cadena desde la edición (cliente que
+    # manda la clave ChainId; sin ella rige stale_classification_guard)
+    r = client.patch(f"/pdvs/{p2['PdvId']}", json={"SubChannelId": sur, "ChainId": chain["ChainId"]})
+    assert r.status_code == 200 and r.json()["SubChannelId"] == sur
+    # …y a un subcanal ajeno vuelve al de la cadena
+    ajeno = _sub(client, ch_id, "Ajeno")
+    r = client.patch(f"/pdvs/{p2['PdvId']}", json={"SubChannelId": ajeno, "ChainId": chain["ChainId"]})
+    assert r.status_code == 200 and r.json()["SubChannelId"] == chain["SubChannelId"]
+
+
+def test_rename_chain_renames_its_subchannel(client, db):
+    ch_id, _ = _channel(client)
+    chain = _chain(client, ch_id, "Kiosco Uno")
+    p = _pdv(client, ch_id, ChainId=chain["ChainId"])
+    r = client.patch(f"/chains/{chain['ChainId']}", json={"Name": "Kiosco Uno Plus"})
+    assert r.status_code == 200 and r.json()["SubChannelId"] == chain["SubChannelId"]
+    assert r.json()["SubChannelName"] == "Kiosco Uno Plus"
+    assert client.get(f"/pdvs/{p['PdvId']}").json()["SubChannelId"] == chain["SubChannelId"]
+    assert len(_audits(db, "SubChannel", chain["SubChannelId"], "SUBCHAN_RENAME")) == 1
+    # subcanal canónico por alias: no se renombra; se crea/usa el del nombre nuevo
+    alias_sc = _sub(client, ch_id, "Kdos")
+    c2 = _chain(client, ch_id, "Kiosco Dos", Aliases="Kdos")
+    assert c2["SubChannelId"] == alias_sc
+    q = _pdv(client, ch_id, ChainId=c2["ChainId"])
+    r = client.patch(f"/chains/{c2['ChainId']}", json={"Name": "Kiosco Dos Bis"})
+    assert r.status_code == 200 and r.json()["SubChannelId"] == alias_sc  # sigue siendo alias
+    assert "Kdos" in _subs_of(db, ch_id) and client.get(f"/pdvs/{q['PdvId']}").json()["SubChannelId"] == alias_sc
+
+
+def test_storecount_does_not_move_subchannel(client):
+    ch_id, _ = _channel(client)
     chain = _chain(client, ch_id)
-    p = _pdv(client, ch_id, ChainId=chain["ChainId"], SubChannelId=sc["SubChannelId"])
-    assert p["SubChannelId"] == sc["SubChannelId"]
+    pdvs = [_pdv(client, ch_id, ChainId=chain["ChainId"]) for _ in range(3)]
+    assert client.patch(f"/chains/{chain['ChainId']}", json={"StoreCount": 80}).status_code == 200
+    assert all(client.get(f"/pdvs/{p['PdvId']}").json()["SubChannelId"] == chain["SubChannelId"] for p in pdvs)
 
 
 def test_pdv_chain_channel_mismatch_and_inactive(client):
@@ -243,12 +317,12 @@ def test_pdv_chain_channel_mismatch_and_inactive(client):
 
 def test_offline_create_with_chain_deactivated_or_merged_meanwhile(client, db):
     """Alta capturada offline con una cadena que después se desactivó/fusionó: entra igual."""
-    ch_id, subs = _channel(client)
+    ch_id, _ = _channel(client)
     src = _chain(client, ch_id, "Tomyshop")
     dst = _chain(client, ch_id, "Tommy Shop", StoreCount=17)
     assert client.post(f"/chains/{src['ChainId']}/merge", json={"TargetChainId": dst["ChainId"]}).status_code == 200
     p = _pdv(client, ch_id, ChainId=src["ChainId"])  # el teléfono todavía tenía la cadena vieja
-    assert p["ChainId"] == dst["ChainId"] and p["SubChannelId"] == subs["mediana"]
+    assert p["ChainId"] == dst["ChainId"] and p["SubChannelId"] == dst["SubChannelId"]
     payload = json.loads(_audits(db, "PDV", p["PdvId"], "PDV_CHAIN_CHANGE")[0].PayloadJson)
     assert payload["source"] == "alta-cadena-fusionada" and payload["sentChainId"] == src["ChainId"]
 
@@ -259,8 +333,8 @@ def test_offline_create_with_chain_deactivated_or_merged_meanwhile(client, db):
 
 
 def test_subchannel_must_belong_to_channel(client):
-    ch_a, _ = _channel(client, with_buckets=False)
-    ch_b, _ = _channel(client, with_buckets=False)
+    ch_a, _ = _channel(client)
+    ch_b, _ = _channel(client)
     sc_b = client.post("/subchannels", json={"ChannelId": ch_b, "Name": "De B"}).json()["SubChannelId"]
     sc_a = client.post("/subchannels", json={"ChannelId": ch_a, "Name": "De A"}).json()["SubChannelId"]
 
@@ -292,10 +366,11 @@ def test_subchannel_must_belong_to_channel(client):
 
 
 def test_pdv_update_chain_rules(client, db):
-    ch_id, subs = _channel(client)
-    plain_ch, _ = _channel(client, with_buckets=False)
+    ch_id, _ = _channel(client)
+    plain_ch, _ = _channel(client)
     a = _chain(client, ch_id, StoreCount=5)
     b = _chain(client, ch_id, StoreCount=50)
+    loose = _sub(client, ch_id, "Suelto")
 
     # fila legacy del canal sin cadena (creada antes de que existieran cadenas… o por cliente viejo)
     legacy = _pdv(client, ch_id)  # sin clave ChainId → tolerante
@@ -305,7 +380,7 @@ def test_pdv_update_chain_rules(client, db):
 
     p = _pdv(client, ch_id, ChainId=a["ChainId"])
     r = client.patch(f"/pdvs/{p['PdvId']}", json={"ChainId": b["ChainId"]})
-    assert r.status_code == 200 and r.json()["ChainId"] == b["ChainId"] and r.json()["SubChannelId"] == subs["grande"]
+    assert r.status_code == 200 and r.json()["ChainId"] == b["ChainId"] and r.json()["SubChannelId"] == b["SubChannelId"]
     ev = _audits(db, "PDV", p["PdvId"], "PDV_CHAIN_CHANGE")
     assert len(ev) == 2
     payload = json.loads(ev[-1].PayloadJson)
@@ -313,22 +388,22 @@ def test_pdv_update_chain_rules(client, db):
 
     # no se puede quitar la cadena quedándose en el canal
     assert client.patch(f"/pdvs/{p['PdvId']}", json={"ChainId": None}).status_code == 422
-    # un subcanal "a mano" se pisa por el derivado
-    r = client.patch(f"/pdvs/{p['PdvId']}", json={"SubChannelId": subs["chica"]})
-    assert r.status_code == 200 and r.json()["SubChannelId"] == subs["grande"]
+    # un subcanal ajeno "a mano" se pisa por el de la cadena
+    r = client.patch(f"/pdvs/{p['PdvId']}", json={"SubChannelId": loose, "ChainId": b["ChainId"]})
+    assert r.status_code == 200 and r.json()["SubChannelId"] == b["SubChannelId"]
 
     # mover un PDV común a un canal con cadenas exige cadena (front nuevo)
     q = _pdv(client, plain_ch)
     assert client.patch(f"/pdvs/{q['PdvId']}", json={"ChannelId": ch_id, "ChainId": None}).status_code == 422
     r = client.patch(f"/pdvs/{q['PdvId']}", json={"ChannelId": ch_id, "ChainId": a["ChainId"]})
-    assert r.status_code == 200 and r.json()["SubChannelId"] == subs["chica"]
+    assert r.status_code == 200 and r.json()["SubChannelId"] == a["SubChannelId"]
     # sacarlo del canal de cadenas limpia cadena y subcanal
     r = client.patch(f"/pdvs/{q['PdvId']}", json={"ChannelId": plain_ch, "ChainId": None})
     assert r.status_code == 200 and r.json()["ChainId"] is None and r.json()["SubChannelId"] is None
 
 
 def test_bandera_is_optional_and_keeps_subchannel(client):
-    ch_id, _ = _channel(client, with_buckets=False)
+    ch_id, _ = _channel(client)
     sc = client.post("/subchannels", json={"ChannelId": ch_id, "Name": "De bandera"}).json()["SubChannelId"]
     ypf = _chain(client, ch_id, "YPF", Kind="bandera")
     # sin bandera: OK aunque el front nuevo mande null
@@ -343,13 +418,12 @@ def test_bandera_is_optional_and_keeps_subchannel(client):
 
 def test_old_clients_are_never_rejected(client, db):
     """PWA vieja / cola offline: no manda la clave ChainId. El alta entra igual."""
-    ch_id, subs = _channel(client)
+    ch_id, _ = _channel(client)
     chain = _chain(client, ch_id, "Tommy Shop", StoreCount=17, Aliases="Tomyshop, Tommy's shop")
-    # (a) subcanal legacy = nombre de la cadena (así cargaba el front viejo) → se deduce
+    # (a) subcanal = nombre (alias) de la cadena (así carga el front viejo) → se deduce y se respeta
     legacy_sc = client.post("/subchannels", json={"ChannelId": ch_id, "Name": "Tommy's shop"}).json()["SubChannelId"]
-    client.delete(f"/subchannels/{legacy_sc}")  # ya desactivado por la migración; el cache viejo lo sigue mandando
     p = _pdv(client, ch_id, SubChannelId=legacy_sc)
-    assert p["ChainId"] == chain["ChainId"] and p["SubChannelId"] == subs["mediana"]
+    assert p["ChainId"] == chain["ChainId"] and p["SubChannelId"] == legacy_sc
     assert json.loads(_audits(db, "PDV", p["PdvId"], "PDV_CHAIN_CHANGE")[0].PayloadJson)["source"] == "alta-subcanal-legacy"
     # (b) sin pista: entra sin cadena, marcado pendiente y auditado
     q = _pdv(client, ch_id)
@@ -363,15 +437,15 @@ def test_old_clients_are_never_rejected(client, db):
 # ── Fusión ───────────────────────────────────────────────────────────
 
 def test_merge_chains(client, db):
-    ch_id, subs = _channel(client)
+    ch_id, _ = _channel(client)
     src = _chain(client, ch_id, "Tomyshop", Aliases="Tomy")
     dst = _chain(client, ch_id, "Tommy Shop", StoreCount=17, IsKeyAccount=True)
     src_pdvs = [_pdv(client, ch_id, ChainId=src["ChainId"]) for _ in range(3)]
-    assert src_pdvs[0]["SubChannelId"] == subs["chica"]
+    assert src_pdvs[0]["SubChannelId"] == src["SubChannelId"] != dst["SubChannelId"]
 
     assert client.post(f"/chains/{src['ChainId']}/merge", json={"TargetChainId": src["ChainId"]}).status_code == 422
     assert client.post(f"/chains/{src['ChainId']}/merge", json={"TargetChainId": 99999999}).status_code == 404
-    other_ch, _ = _channel(client, with_buckets=False)
+    other_ch, _ = _channel(client)
     foreign = _chain(client, other_ch)
     assert client.post(f"/chains/{src['ChainId']}/merge", json={"TargetChainId": foreign["ChainId"]}).status_code == 422
 
@@ -383,7 +457,7 @@ def test_merge_chains(client, db):
     for p in src_pdvs:
         d = client.get(f"/pdvs/{p['PdvId']}").json()
         assert d["ChainId"] == dst["ChainId"] and d["IsKeyAccount"] is True
-        assert d["SubChannelId"] == subs["mediana"]  # tamaño del destino (17)
+        assert d["SubChannelId"] == dst["SubChannelId"]  # subcanal del destino
     gone = client.get(f"/chains/{src['ChainId']}").json()
     assert gone["IsActive"] is False and gone["PdvCount"] == 0
 
@@ -392,6 +466,10 @@ def test_merge_chains(client, db):
         assert len(ev) == 1
         payload = json.loads(ev[0].PayloadJson)
         assert payload["pdvCount"] == 3 and sorted(payload["pdvIds"]) == sorted(p["PdvId"] for p in src_pdvs)
+        assert payload["subchannel"] == {"moved": 3, "deactivated": [src["SubChannelId"]]}
+    # el subcanal del origen quedó sin PDVs → desactivado y auditado
+    assert _subs_of(db, ch_id)["Tomyshop"].IsActive is False
+    assert len(_audits(db, "SubChannel", src["SubChannelId"], "SUBCHAN_DEACTIVATE")) == 1
     # el nombre fusionado sigue matcheando para clientes viejos
     s = SessionLocal()
     assert svc.find_chain_by_text(s, ch_id, "TOMYSHOP").ChainId == dst["ChainId"]
@@ -405,7 +483,7 @@ def test_admin_list_chain_filters(client):
     zone = client.post("/zones", json={"Name": f"Z_{_uid()}"}).json()["ZoneId"]
     ka = _chain(client, ch_id, IsKeyAccount=True)
     plain = _chain(client, ch_id)
-    other_ch, _ = _channel(client, with_buckets=False)
+    other_ch, _ = _channel(client)
     p_ka = _pdv(client, ch_id, ChainId=ka["ChainId"], ZoneId=zone)
     p_plain = _pdv(client, ch_id, ChainId=plain["ChainId"], ZoneId=zone)
     p_none = _pdv(client, other_ch, ZoneId=zone)
@@ -434,8 +512,8 @@ def test_stale_client_edit_does_not_undo_chain_classification(client, db):
     """H1: form viejo/desactualizado (sin clave ChainId) que manda el canal y subcanal
     de ANTES de la migración junto con otro campo: se guarda el campo, la clasificación
     no se toca y queda auditado."""
-    ch_id, subs = _channel(client)
-    old_ch, _ = _channel(client, with_buckets=False)
+    ch_id, _ = _channel(client)
+    old_ch, _ = _channel(client)
     old_sc = client.post("/subchannels", json={"ChannelId": old_ch, "Name": "Key Accounts"}).json()["SubChannelId"]
     chain = _chain(client, ch_id, StoreCount=50)
     p = _pdv(client, ch_id, ChainId=chain["ChainId"])
@@ -444,7 +522,7 @@ def test_stale_client_edit_does_not_undo_chain_classification(client, db):
     assert r.status_code == 200, r.text
     b = r.json()
     assert b["Address"] == "Nueva 123"
-    assert (b["ChannelId"], b["SubChannelId"], b["ChainId"]) == (ch_id, subs["grande"], chain["ChainId"])
+    assert (b["ChannelId"], b["SubChannelId"], b["ChainId"]) == (ch_id, chain["SubChannelId"], chain["ChainId"])
     ev = _audits(db, "PDV", p["PdvId"], "PDV_CLASS_IGNORED")
     assert len(ev) == 1
     ign = json.loads(ev[0].PayloadJson)["ignored"]
@@ -453,7 +531,7 @@ def test_stale_client_edit_does_not_undo_chain_classification(client, db):
     assert len(_audits(db, "PDV", p["PdvId"], "PDV_CHAIN_CHANGE")) == 1
 
     # mandar los valores ACTUALES sin la clave no audita nada (no hay nada que ignorar)
-    r = client.patch(f"/pdvs/{p['PdvId']}", json={"ChannelId": ch_id, "SubChannelId": subs["grande"], "City": "X"})
+    r = client.patch(f"/pdvs/{p['PdvId']}", json={"ChannelId": ch_id, "SubChannelId": chain["SubChannelId"], "City": "X"})
     assert r.status_code == 200 and len(_audits(db, "PDV", p["PdvId"], "PDV_CLASS_IGNORED")) == 1
 
     # cambio deliberado: cliente que manda la clave ChainId explícita → sí sale de la cadena
@@ -461,27 +539,23 @@ def test_stale_client_edit_does_not_undo_chain_classification(client, db):
     assert r.status_code == 200 and r.json()["ChainId"] is None and r.json()["ChannelId"] == old_ch
 
 
-@pytest.mark.parametrize("name,expected", [
-    ("Chica", "chica"), ("Chica (menos de 10 PDVs)", "chica"), ("Mediana(11 a 30)", "mediana"),
-    ("  GRANDE  (más de 30 PDVs)", "grande"), ("Chicago Kiosco", None), ("Grande Almacen", None),
-    ("Medianas", None), ("Cadena Chica", None), ("", None), (None, None),
-])
-def test_bucket_key_matches_only_the_designed_names(name, expected):
-    assert svc.bucket_key(name) == expected
-
-
-def test_bucket_subchannel_ignores_lookalike_names(client):
-    """M2: "Chicago Kiosco" / "Grande Almacen" no son escalones de tamaño."""
-    ch_id, _ = _channel(client, with_buckets=False)
-    for n in ("Chicago Kiosco", "Grande Almacen"):  # creados ANTES: ganarían por id
-        assert client.post("/subchannels", json={"ChannelId": ch_id, "Name": n}).status_code == 201
-    real = {}
-    for n in ("Chica (menos de 10 PDVs)", "Grande"):
-        real[n.split()[0].lower()] = client.post("/subchannels", json={"ChannelId": ch_id, "Name": n}).json()["SubChannelId"]
-    small = _chain(client, ch_id, StoreCount=3)
-    big = _chain(client, ch_id, StoreCount=90)
-    assert _pdv(client, ch_id, ChainId=small["ChainId"])["SubChannelId"] == real["chica"]
-    assert _pdv(client, ch_id, ChainId=big["ChainId"])["SubChannelId"] == real["grande"]
+def test_merge_keeps_src_subchannel_if_other_pdvs_use_it(client, db):
+    """El subcanal del origen solo se desactiva si ningún PDV lo sigue usando."""
+    ch_id, _ = _channel(client)
+    src = _chain(client, ch_id, "Kiosco Viejo")
+    dst = _chain(client, ch_id, "Kiosco Nuevo")
+    p_src = _pdv(client, ch_id, ChainId=src["ChainId"])
+    from app.models import PDV
+    other_ch, _ = _channel(client)
+    stray = _pdv(client, other_ch)
+    s = SessionLocal()  # fila legacy cruzada que todavía referencia el subcanal
+    s.query(PDV).filter(PDV.PdvId == stray["PdvId"]).update({PDV.SubChannelId: src["SubChannelId"]})
+    s.commit()
+    s.close()
+    r = client.post(f"/chains/{src['ChainId']}/merge", json={"TargetChainId": dst["ChainId"]})
+    assert r.status_code == 200, r.text
+    assert client.get(f"/pdvs/{p_src['PdvId']}").json()["SubChannelId"] == dst["SubChannelId"]
+    assert _subs_of(db, ch_id)["Kiosco Viejo"].IsActive is True
 
 
 def test_duplicates_consider_aliases_and_reactivation(client):

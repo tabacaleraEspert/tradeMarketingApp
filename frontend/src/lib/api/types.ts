@@ -292,6 +292,8 @@ export interface Chain {
   AccountManagerUserId?: number | null;
   StoreCount?: number | null;        // locales reales de la cadena (carga admin)
   CreatedAt?: string;
+  /** Comentario (zona) del subcanal de la cadena: ayuda a elegir la correcta. */
+  SubChannelDescription?: string | null;
 }
 
 /** Fila de /chains/all (gestión): + conteos y nombres resueltos. */
@@ -300,7 +302,9 @@ export interface ChainAdmin extends Chain {
   AccountManagerName: string | null;
   PdvCount: number;
   EffectiveStoreCount: number;
-  SizeBucket: string | null;         // Chica / Mediana / Grande (solo cadenas)
+  // Subcanal de la cadena (Kind "cadena": el subcanal del PDV es el nombre de la cadena)
+  SubChannelId: number | null;
+  SubChannelName: string | null;
 }
 
 export interface Route {

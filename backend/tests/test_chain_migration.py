@@ -169,9 +169,8 @@ def test_plan_invariant_fails_in_dry_run_not_in_commit():
     ("GRANDE (más de 30 PDVs)", "grande"), ("Chicago Kiosco", None), ("Grande Almacen", None), ("Medianas", None),
 ])
 def test_bucket_subchannel_is_matched_exactly(name, expected):
-    """M2 — y la regla es la misma que usa el server."""
-    from app.services import chains as svc
-    assert m.is_bucket_subchannel(name) == expected == svc.bucket_key(name)
+    """M2 (script histórico: el server ya no usa escalones de tamaño)."""
+    assert m.is_bucket_subchannel(name) == expected
 
 
 def test_lookalike_subchannels_are_chains_not_buckets():

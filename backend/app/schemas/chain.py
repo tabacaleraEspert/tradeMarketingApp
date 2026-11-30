@@ -81,6 +81,8 @@ class ChainPublic(BaseModel):
     IsKeyAccount: bool
     Aliases: str | None = None
     IsActive: bool
+    # Comentario (zona) del subcanal canónico de la cadena: ayuda a elegir la correcta
+    SubChannelDescription: str | None = None
 
     class Config:
         from_attributes = True
@@ -108,4 +110,7 @@ class ChainAdmin(Chain):
     AccountManagerName: str | None = None
     PdvCount: int = 0          # PDVs activos de la app vinculados a la cadena
     EffectiveStoreCount: int = 0  # StoreCount o, si es NULL, PdvCount
-    SizeBucket: str | None = None  # Chica / Mediana / Grande (solo Kind='cadena')
+    # Subcanal canónico (Kind='cadena': el subcanal del PDV es el nombre de la cadena)
+    SubChannelId: int | None = None
+    SubChannelName: str | None = None
+    SubChannelDescription: str | None = None
