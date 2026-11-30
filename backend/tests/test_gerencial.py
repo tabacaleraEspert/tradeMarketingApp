@@ -657,3 +657,43 @@ def test_activadores_fuera_de_la_nomina(db):
     assert rep.UserId in base.nomina and rep.UserId in base.rep_ids()
     assert activador.UserId not in base.nomina
     assert activador.UserId not in base.rep_ids()
+
+
+def test_vencido_se_sirve_ya_y_se_recalcula_aparte(client, monkeypatch):
+    """Pasado el TTL nadie espera: sale lo guardado y el recálculo va por otro
+    lado (acá se captura en vez de lanzarlo)."""
+    from app.routers import intelligence as router
+
+    params = {"months": "2026-04"}
+    first = client.get("/intelligence/gerencial/resumen", params=params).json()
+    censo = client.get("/intelligence/gerencial/censo").json()
+
+    refreshed = []
+    for cache in (router._GERENCIAL_CACHE, router._GERENCIAL_CENSO_CACHE):
+        monkeypatch.setattr(cache, "_fresh", lambda written_at: False)  # todo vencido, pero conservado
+        monkeypatch.setattr(cache, "_refresh_in_background", lambda key, build, timeout: refreshed.append(key[0]))
+    monkeypatch.setattr(G, "load_month_data", lambda *a, **k: pytest.fail("no debía calcular en el pedido"))
+
+    assert client.get("/intelligence/gerencial/resumen", params=params).json() == first
+    assert client.get("/intelligence/gerencial/censo").json() == censo
+    assert {"base", "month", "censo"} <= set(refreshed)
+
+
+def test_prewarm_arma_lo_que_falta_y_despues_no_toca_la_base(client, monkeypatch):
+    from app.routers import intelligence as router
+
+    router._GERENCIAL_CACHE.clear()
+    router._GERENCIAL_CENSO_CACHE.clear()
+    calls = []
+    real = G.load_month_data
+    monkeypatch.setattr(G, "load_month_data", lambda db, base, months: calls.append(list(months)) or real(db, base, months))
+
+    router.prewarm_gerencial()
+    assert calls == [G.parse_months(None)]  # los meses que abre la pantalla, en una pasada
+
+    monkeypatch.setattr(router.GC, "load_census", lambda *a, **k: pytest.fail("no debía recargar el censo"))
+    router.prewarm_gerencial()
+    assert len(calls) == 1
+    # Lo que quedó es lo que lee la pantalla: el pedido por defecto no calcula.
+    assert client.get("/intelligence/gerencial/resumen").status_code == 200
+    assert len(calls) == 1

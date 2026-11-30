@@ -28,6 +28,7 @@ export type RepRef = { id: number; zoneId: number | null };
 export function EquipoTab({
   data,
   censo,
+  censoLoading,
   censoError,
   onRetryCenso,
   zoneId,
@@ -38,8 +39,10 @@ export function EquipoTab({
   onSelectRep,
 }: {
   data: GerencialEquipo;
-  /** Último censo (Cobertura y Categorización); null mientras carga. */
+  /** Último censo (Cobertura y Categorización); null en la primera carga. */
   censo: GerencialCenso | null;
+  /** Hay un pedido en curso: si `censo` no es null, es el del filtro anterior. */
+  censoLoading: boolean;
   censoError: boolean;
   onRetryCenso: () => void;
   zoneId: number | null;
@@ -109,8 +112,13 @@ export function EquipoTab({
           <Skeleton className="h-72 w-full rounded-xl" aria-label="Cargando el censo" />
         )
       )}
-      {subtab === "cobertura" && censo && <CoberturaTable data={censo} onSelectRep={onSelectRep} />}
-      {subtab === "categorizacion" && censo && <CategorizacionTable data={censo} onSelectRep={onSelectRep} />}
+      {(subtab === "cobertura" || subtab === "categorizacion") && censo && (
+        <div className={`transition-opacity ${censoLoading ? "opacity-50 pointer-events-none" : ""}`} aria-busy={censoLoading}>
+          {subtab === "cobertura"
+            ? <CoberturaTable data={censo} onSelectRep={onSelectRep} />
+            : <CategorizacionTable data={censo} onSelectRep={onSelectRep} />}
+        </div>
+      )}
       {subtab === "variable" && <VariableTab zoneId={zoneId} repId={repId} onSelectRep={onSelectRep} />}
     </div>
   );

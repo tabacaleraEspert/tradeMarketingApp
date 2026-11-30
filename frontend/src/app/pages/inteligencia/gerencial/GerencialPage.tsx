@@ -153,14 +153,17 @@ export function GerencialPage() {
     const seq = ++censoSeq.current;
     setCensoLoading(true);
     setCensoError(false);
-    setCenso(null); // no mostrar el censo del filtro anterior bajo el filtro nuevo
+    // El censo del filtro anterior queda a la vista, atenuado (`censoLoading`),
+    // hasta que llega el nuevo: sin skeleton en cada cambio de área o rep.
     intelligenceApi
       .gerencialCenso({ zone_id: zoneId ?? undefined, user_id: repId ?? undefined })
       .then((c) => {
         if (seq === censoSeq.current) setCenso(c);
       })
       .catch(() => {
-        if (seq === censoSeq.current) setCensoError(true);
+        if (seq !== censoSeq.current) return;
+        setCenso(null); // con error no puede quedar el censo de otro filtro
+        setCensoError(true);
       })
       .finally(() => {
         if (seq === censoSeq.current) setCensoLoading(false);
@@ -275,7 +278,9 @@ export function GerencialPage() {
                 <p className={`text-[10px] font-semibold uppercase tracking-wider ${active ? "text-white/75" : "text-muted-foreground"}`}>
                   {TAB_TITLE[c.key]}
                 </p>
-                <p className="mt-1 text-2xl font-bold tabular-nums">{c.value}</p>
+                <p className={`mt-1 text-2xl font-bold tabular-nums transition-opacity ${
+                  CENSO_TABS.includes(c.key) && censoLoading ? "opacity-50" : ""
+                }`}>{c.value}</p>
                 <p className={`mt-1 text-xs ${active ? "text-white/75" : "text-muted-foreground"}`}>{c.label}</p>
               </button>
             );
@@ -308,6 +313,7 @@ export function GerencialPage() {
             <EquipoTab
               data={equipo}
               censo={censo}
+              censoLoading={censoLoading}
               censoError={censoError}
               onRetryCenso={() => setReloadKey((k) => k + 1)}
               zoneId={zoneId}

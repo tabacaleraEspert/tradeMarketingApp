@@ -522,6 +522,9 @@ def _chain_schema_problems(db: Session) -> list[str]:
     return problems
 
 
+_GERENCIAL_PREWARM_EVERY_SECONDS = 1200.0
+
+
 @app.on_event("startup")
 def _prewarm_intelligence_on_startup() -> None:
     """Arma en segundo plano el censo de Inteligencia (lo usan la sección y el
@@ -532,13 +535,28 @@ def _prewarm_intelligence_on_startup() -> None:
         return
     import logging
     import threading
+    import time
+    from datetime import datetime
+
+    log = logging.getLogger("app")
 
     def run() -> None:
+        from .routers import intelligence
+        from .services.kpi_engine import BUSINESS_TZ
         try:
-            from .routers import intelligence
             intelligence.prewarm()
         except Exception:
-            logging.getLogger("app").exception("No se pudo precalentar Inteligencia al arrancar")
+            log.exception("No se pudo precalentar Inteligencia al arrancar")
+        # La vista gerencial se guarda por día: se rearma al arrancar y, en
+        # horario laboral, cada vez que no queda nada guardado (día nuevo o más
+        # de 2 h sin uso). Con algo guardado no toca la base.
+        while True:
+            try:
+                if 7 <= datetime.now(BUSINESS_TZ).hour < 21:
+                    intelligence.prewarm_gerencial()
+            except Exception:
+                log.exception("No se pudo precalentar la vista gerencial")
+            time.sleep(_GERENCIAL_PREWARM_EVERY_SECONDS)
 
     threading.Thread(target=run, daemon=True, name="intel-prewarm").start()
 

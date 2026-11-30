@@ -90,6 +90,24 @@ class SharedTTLCache:
         entry = self._load(key)
         return entry[1] if entry is not None and self._fresh(entry[0]) else None
 
+    def peek(self, key: tuple) -> Optional[Any]:
+        """El valor vigente o el vencido-conservado, sin recalcular nada."""
+        entry = self._load(key)
+        return entry[1] if entry is not None else None
+
+    def get_or_refresh(self, key: tuple, build, *, lock_timeout: float = 120.0) -> Optional[Any]:
+        """Como `get()`, pero si solo queda el vencido lo devuelve YA y lanza el
+        recálculo en segundo plano. None si no hay nada: ahí calcula quien llama
+        (con su `lock()`), que puede necesitar la sesión del request.
+
+        `build()` corre en otro thread: no debe usar la sesión de DB del request."""
+        entry = self._load(key)
+        if entry is None:
+            return None
+        if not self._fresh(entry[0]):
+            self._refresh_in_background(key, build, lock_timeout)
+        return entry[1]
+
     def _load(self, key: tuple) -> Optional[tuple[float, Any]]:
         """`(escrito_en, valor)` vigente o vencido-conservado, o None. Si lo que
         hay en memoria venció, mira el disco: otro worker pudo haberlo renovado."""

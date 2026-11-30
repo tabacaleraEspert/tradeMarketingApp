@@ -269,16 +269,25 @@ def _gerencial_months(months: Optional[str]) -> list:
 # arrastre el día anterior.
 # El namespace lleva la versión del código: un cache escrito por otra versión
 # (otra forma de los datos) queda en otra carpeta y no se lee.
+# Vencido se conserva 90 min más y se sirve mientras se recalcula en segundo
+# plano (igual que Inteligencia): solo espera quien entra sin nada guardado, y
+# a ese caso lo cubre `prewarm_gerencial`.
 _GERENCIAL_CACHE = SharedTTLCache(
     "gerencial",
     ttl_seconds=1800.0,
+    stale_seconds=5400.0,
     namespace=f"{settings.resolved_database_url}|{G.cache_version()}",
 )
 
 
-def _gerencial_base(db: Session, today: date) -> G.Base:
+def _gerencial_base(db: Session, today: date, allow_stale: bool = True) -> G.Base:
+    """`allow_stale=False` para ARMAR algo que se va a guardar como recién
+    hecho: no puede salir de una base vencida."""
     key = ("base", today)
-    base = _GERENCIAL_CACHE.get(key)  # camino rápido, sin lock
+    if allow_stale:
+        base = _GERENCIAL_CACHE.get_or_refresh(key, _own_session(G.Base))  # camino rápido, sin lock
+    else:
+        base = _GERENCIAL_CACHE.get(key)
     if base is None:
         with _GERENCIAL_CACHE.lock():
             base = _GERENCIAL_CACHE.get(key)
@@ -297,8 +306,11 @@ def _gerencial_shared(db: Session, parsed: list) -> G.Shared:
     today = G.E._business_today()
     base = _gerencial_base(db, today)
 
+    def rebuild(m):
+        return _own_session(lambda own: G.load_month_data(own, _gerencial_base(own, today, allow_stale=False), [m])[m])
+
     def cached() -> dict:
-        return {m: _GERENCIAL_CACHE.get(("month", m, today)) for m in parsed}
+        return {m: _GERENCIAL_CACHE.get_or_refresh(("month", m, today), rebuild(m)) for m in parsed}
 
     data = cached()
     if any(d is None for d in data.values()):
@@ -338,12 +350,61 @@ def get_gerencial_resumen(
 # Censo y variable tienen su propio cache y, sobre todo, su propio lock: son
 # cálculos largos y no deben frenar al resumen (ni entre sí).
 _GERENCIAL_CENSO_CACHE = SharedTTLCache(
-    "gerencial-censo", ttl_seconds=1800.0,
+    "gerencial-censo", ttl_seconds=1800.0, stale_seconds=5400.0,
     namespace=f"{settings.resolved_database_url}|{G.cache_version()}|{GC.cache_version()}",
 )
 _GERENCIAL_VARIABLE_CACHE = SharedTTLCache(
     "gerencial-variable", ttl_seconds=1800.0, namespace=settings.resolved_database_url,
 )
+
+
+def _gerencial_census(db: Session, base: G.Base, today: date):
+    key = ("censo", today)
+    snap = _GERENCIAL_CENSO_CACHE.get_or_refresh(
+        key, _own_session(lambda own: GC.load_census(own, _gerencial_base(own, today, allow_stale=False))))
+    if snap is None:
+        with _GERENCIAL_CENSO_CACHE.lock():
+            snap = _GERENCIAL_CENSO_CACHE.get(key)
+            if snap is None:
+                snap = GC.load_census(db, base)
+                _GERENCIAL_CENSO_CACHE.set(key, snap)
+    return snap
+
+
+_GERENCIAL_PREWARM_LOCK_SECONDS = 300.0
+
+
+def prewarm_gerencial() -> None:
+    """Deja armado lo que abre la pantalla por defecto (base, últimos meses y
+    último censo) si no hay nada guardado, ni siquiera vencido. Lo llama el
+    arranque y después un ciclo en horario laboral: sin esto, el primero que
+    entra cada día espera el cálculo completo. La variable mensual queda
+    afuera: el motor es por rep y la pantalla ya la arma de a tandas."""
+    today = G.E._business_today()
+    months = G.parse_months(None)
+
+    keys = [("base", today)] + [("month", m, today) for m in months]
+
+    def missing() -> bool:
+        return any(_GERENCIAL_CACHE.peek(k) is None for k in keys)
+
+    def censo_missing() -> bool:
+        return _GERENCIAL_CENSO_CACHE.peek(("censo", today)) is None
+
+    # Los workers arrancan juntos y precalientan a la vez: calcula el que toma
+    # el lock; el resto espera y, si no lo consigue, NO calcula en paralelo
+    # (los pedidos de adentro reentran en el mismo lock).
+    def run(db: Session) -> None:
+        if missing():
+            with _GERENCIAL_CACHE.lock(timeout=_GERENCIAL_PREWARM_LOCK_SECONDS) as acquired:
+                if acquired and missing():
+                    _gerencial_shared(db, months)
+        if censo_missing():
+            with _GERENCIAL_CENSO_CACHE.lock(timeout=_GERENCIAL_PREWARM_LOCK_SECONDS) as acquired:
+                if acquired and censo_missing():
+                    _gerencial_census(db, _gerencial_base(db, today), today)
+
+    _own_session(run)()
 
 
 @router.get("/gerencial/censo")
@@ -356,15 +417,7 @@ def get_gerencial_censo(
     No depende de los meses del filtro (ver `services/gerencial_censo.py`)."""
     today = G.E._business_today()
     base = _gerencial_base(db, today)
-    key = ("censo", today)
-    snap = _GERENCIAL_CENSO_CACHE.get(key)
-    if snap is None:
-        with _GERENCIAL_CENSO_CACHE.lock():
-            snap = _GERENCIAL_CENSO_CACHE.get(key)
-            if snap is None:
-                snap = GC.load_census(db, base)
-                _GERENCIAL_CENSO_CACHE.set(key, snap)
-    return GC.build_censo(base, snap, zone_id, user_id)
+    return GC.build_censo(base, _gerencial_census(db, base, today), zone_id, user_id)
 
 
 # Tope de cálculo por pedido de la variable: el motor es por usuario y lento
