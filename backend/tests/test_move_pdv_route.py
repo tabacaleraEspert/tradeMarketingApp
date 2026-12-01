@@ -123,3 +123,33 @@ def test_gestion_muestra_campana_si_no_hay_regular(client):
     reg = _route(client, a["UserId"])
     r = client.post("/routes/move-pdv", json={"pdv_id": p, "to_route_id": reg["RouteId"], "from_route_id": camp["RouteId"]})
     assert r.json()["from"] == [camp["Name"]] and _order(camp["RouteId"]) == []
+
+
+def test_optimizar_todas(client):
+    """01/12: "Optimizar todas" reordena en bloque lo que muestra la lista; el TM no toca
+    campañas ajenas a su equipo."""
+    a = _user(client, "vendedor")
+    ch = client.post("/channels", json={"Name": f"MvCh_{_uid()}"}).json()["ChannelId"]
+    r1, r2 = _route(client, a["UserId"]), _route(client, a["UserId"], "campaign", end=today_ar() + timedelta(days=30))
+    p0, p2, p1 = (_pdv_at(client, ch, -34.60, -58.40 + d * 0.01) for d in (0, 2, 1))
+    for rid in (r1["RouteId"], r2["RouteId"]):
+        for i, p in enumerate((p0, p2, p1)):
+            assert client.post(f"/routes/{rid}/pdvs", json={"PdvId": p, "SortOrder": i}).status_code == 201
+    other = _route(client, a["UserId"])  # fuera del filtro: no se toca
+    q0, q2, q1 = (_pdv_at(client, ch, -34.70, -58.40 + d * 0.01) for d in (0, 2, 1))
+    for i, p in enumerate((q0, q2, q1)):
+        assert client.post(f"/routes/{other['RouteId']}/pdvs", json={"PdvId": p, "SortOrder": i}).status_code == 201
+
+    res = client.post("/routes/optimize-all", json={"q": r1["Name"]})
+    assert res.status_code == 200, res.text
+    assert res.json() == {"optimized": 1, "skipped": 0}
+    assert _order(r1["RouteId"]) == [p0, p1, p2]
+    assert _order(other["RouteId"]) == [q0, q2, q1]
+
+    assert client.post("/routes/optimize-all", json={"q": r2["Name"], "route_type": "campaign"}).json()["optimized"] == 1
+    assert _order(r2["RouteId"]) == [p0, p1, p2]
+
+    tm = _user(client, "territory_manager")
+    h = _login(client, tm["Email"])
+    assert client.post("/routes/optimize-all", json={}, headers=h).json()["optimized"] == 0
+    assert client.post("/routes/optimize-all", json={}, headers=_login(client, a["Email"])).status_code == 403

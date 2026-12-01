@@ -26,6 +26,7 @@ import {
   Search,
   ArrowUpDown,
   LayoutGrid,
+  Zap,
 } from "lucide-react";
 import { routesApi, useZones, useUsers, useForms, usePaginated, BEJERMAN_ZONES, reportsApi } from "@/lib/api";
 import type { Route, RouteStats } from "@/lib/api";
@@ -293,6 +294,27 @@ export function RouteManagement() {
     loadStats();
   }, [refetchRoutes, loadStats]);
 
+  // "Optimizar todas": reordena en bloque las rutas que muestra la lista (mismos filtros),
+  // sin entrar una por una al editor.
+  const [optimizingAll, setOptimizingAll] = useState(false);
+  const optimizeAll = async () => {
+    const scope = searchQ.trim() || routeFilters.route_type ? "las rutas filtradas" : "todas las rutas activas";
+    if (!window.confirm(`¿Optimizar el orden de visita de ${scope}? Cambia el orden de los días que todavía no empezaron.`)) return;
+    setOptimizingAll(true);
+    try {
+      const r = await api.post<{ optimized: number; skipped: number }>("/routes/optimize-all", {
+        q: searchQ.trim() || null,
+        route_type: routeFilters.route_type || null,
+      });
+      toast.success(`${r.optimized} rutas optimizadas${r.skipped ? ` · ${r.skipped} sin permiso, salteadas` : ""}`);
+      refetch();
+    } catch (e: any) {
+      toast.error(e?.message || "No se pudieron optimizar las rutas");
+    } finally {
+      setOptimizingAll(false);
+    }
+  };
+
   const { data: zones } = useZones();
   const { data: users } = useUsers();
   const { data: forms } = useForms();
@@ -473,6 +495,18 @@ export function RouteManagement() {
             <Plus size={20} />
             Nueva Ruta
           </Button>
+          {canManage && (
+            <Button
+              variant="outline"
+              onClick={optimizeAll}
+              disabled={optimizingAll}
+              className="gap-2"
+              title="Reordena por cercanía los PDVs de todas las rutas de la lista (respeta búsqueda y tipo)"
+            >
+              <Zap size={18} />
+              {optimizingAll ? "Optimizando..." : "Optimizar todas"}
+            </Button>
+          )}
           {canManageCampaigns && (
             <Button
               variant="outline"

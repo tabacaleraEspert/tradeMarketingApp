@@ -1185,6 +1185,26 @@ def list_routes(
     return _routes_to_response_batch(routes, db)
 
 
+def _admin_routes_query(db: Session, current_user, text: str | None, route_type: str | None = None,
+                        assigned_user_id: int | None = None, is_active: bool | None = None):
+    """Filtros de la lista de Gestión de rutas (también los usa "Optimizar todas")."""
+    q = _visible_routes_query(db, current_user)
+    if assigned_user_id is not None:
+        q = q.filter(RouteModel.AssignedUserId == assigned_user_id)
+    if is_active is not None:
+        q = q.filter(RouteModel.IsActive == is_active)
+    if route_type:
+        q = q.filter(RouteModel.RouteType == route_type)
+    if text:
+        like = f"%{text}%"
+        q = q.outerjoin(UserModel, RouteModel.AssignedUserId == UserModel.UserId).filter(or_(
+            RouteModel.Name.ilike(like),
+            RouteModel.BejermanZone.ilike(like),
+            UserModel.DisplayName.ilike(like),
+        ))
+    return q
+
+
 @router.get("/admin-list", response_model=Page[Route])
 def admin_list_routes(
     p: PageParams = Depends(),
@@ -1199,20 +1219,7 @@ def admin_list_routes(
     Devuelve envelope {items, total, page, page_size, has_more}. ``q`` busca en
     nombre de ruta, TM asignado y zona Bejerman (ILIKE). Respeta jerarquía.
     """
-    q = _visible_routes_query(db, current_user)
-    if assigned_user_id is not None:
-        q = q.filter(RouteModel.AssignedUserId == assigned_user_id)
-    if is_active is not None:
-        q = q.filter(RouteModel.IsActive == is_active)
-    if route_type:
-        q = q.filter(RouteModel.RouteType == route_type)
-    if p.q:
-        like = f"%{p.q}%"
-        q = q.outerjoin(UserModel, RouteModel.AssignedUserId == UserModel.UserId).filter(or_(
-            RouteModel.Name.ilike(like),
-            RouteModel.BejermanZone.ilike(like),
-            UserModel.DisplayName.ilike(like),
-        ))
+    q = _admin_routes_query(db, current_user, p.q, route_type, assigned_user_id, is_active)
     items, total = paginate(q.order_by(RouteModel.RouteId), p)
     return make_page(_routes_to_response_batch(items, db), total, p)
 
@@ -2271,6 +2278,48 @@ def _optimize_route_order(db: Session, route: RouteModel) -> None:
         for rdp in db.query(RouteDayPdvModel).filter(RouteDayPdvModel.RouteDayId.in_(day_ids)).all():
             if rdp.PdvId in order_map:
                 rdp.PlannedOrder = order_map[rdp.PdvId]
+
+
+class OptimizeAllRequest(BaseModel):
+    q: str | None = None
+    route_type: str | None = None
+
+
+@router.post("/optimize-all", dependencies=[Depends(require_role("territory_manager"))])
+def optimize_all_routes(
+    data: OptimizeAllRequest,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Botón "Optimizar todas" de Gestión de rutas (01/12): reordena por vecino más cercano
+    todas las rutas activas y vigentes que muestra la lista con esos filtros, sin entrar
+    una por una. Las que el usuario no puede editar (p.ej. campañas ajenas) se saltean."""
+    today = _today_ar()
+    routes = (
+        _admin_routes_query(db, current_user, (data.q or "").strip() or None, data.route_type, is_active=True)
+        .filter(or_(RouteModel.EndDate.is_(None), RouteModel.EndDate >= today))
+        .order_by(RouteModel.RouteId)
+        .all()
+    )
+    done, skipped = [], 0
+    for r in routes:
+        try:
+            _assert_route_access(db, current_user, r)
+            if _is_campaign(r):
+                _assert_campaign_rules(db, current_user, r)
+        except HTTPException:
+            skipped += 1
+            continue
+        _optimize_route_order(db, r)
+        done.append(r.RouteId)
+    if done:
+        db.add(AuditEventModel(
+            UserId=current_user.UserId, Entity="Route", EntityId=str(done[0]), Action="ROUTE_OPTIMIZE_ALL",
+            PayloadJson=_json.dumps({"rutas": done, "filtros": data.model_dump()}, ensure_ascii=False),
+        ))
+    db.commit()
+    _MAP_CACHE.clear()
+    return {"optimized": len(done), "skipped": skipped}
 
 
 class PdvRouteMove(BaseModel):
