@@ -2276,6 +2276,7 @@ def _optimize_route_order(db: Session, route: RouteModel) -> None:
 class PdvRouteMove(BaseModel):
     pdv_id: int
     to_route_id: int | None = None  # None = dejarlo sin ruta
+    from_route_id: int | None = None  # ruta que Gestión muestra como actual (puede ser campaña)
 
 
 @router.post("/move-pdv", dependencies=[Depends(require_role("territory_manager"))])
@@ -2284,9 +2285,14 @@ def move_pdv_to_route(
     current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Cambia la ruta regular de un PDV en un paso: lo saca de la(s) ruta(s) regular(es)
-    vigente(s) donde está, lo suma a la ruta destino (con su trade y sus días futuros) y
-    re-optimiza el orden de las rutas tocadas. Las campañas no se tocan."""
+    """Cambia la ruta de un PDV en un paso: lo saca de donde está, lo suma a la ruta destino
+    (con sus días futuros) y re-optimiza el orden de las rutas tocadas.
+
+    - Destino regular (o None): sale de toda ruta regular vigente + de `from_route_id` si es
+      campaña; el PDV pasa al trade del destino.
+    - Destino campaña (admin o manager del asignado, ver `_assert_campaign_rules`; 01/12:
+      Santiago suma PDVs a las cadenas de Martín): sin exclusividad, así que solo sale de
+      `from_route_id` y el dueño del PDV no cambia."""
     pdv = db.query(PDVModel).filter(PDVModel.PdvId == data.pdv_id).first()
     if not pdv:
         raise HTTPException(status_code=404, detail="PDV no encontrado")
@@ -2295,21 +2301,22 @@ def move_pdv_to_route(
         dest = db.query(RouteModel).filter(RouteModel.RouteId == data.to_route_id).first()
         if not dest:
             raise HTTPException(status_code=404, detail="Ruta destino no encontrada")
-        if _is_campaign(dest):
-            raise HTTPException(status_code=400, detail="El destino tiene que ser una ruta regular, no una campaña")
         _assert_route_access(db, current_user, dest)
+        if _is_campaign(dest):
+            _assert_campaign_rules(db, current_user, dest)
+    to_campaign = _is_campaign(dest)
 
     today = _today_ar()
-    origins = (
-        db.query(RouteModel)
-        .join(RoutePdvModel, RoutePdvModel.RouteId == RouteModel.RouteId)
-        .filter(
-            RoutePdvModel.PdvId == pdv.PdvId,
-            or_(RouteModel.RouteType.is_(None), RouteModel.RouteType != ROUTE_CAMPAIGN),
-            or_(RouteModel.EndDate.is_(None), RouteModel.EndDate >= today),
-        )
-        .all()
-    )
+    live = or_(RouteModel.EndDate.is_(None), RouteModel.EndDate >= today)
+    in_route = RouteModel.RouteId.in_(db.query(RoutePdvModel.RouteId).filter(RoutePdvModel.PdvId == pdv.PdvId))
+    origins = [] if to_campaign else db.query(RouteModel).filter(
+        in_route, live, or_(RouteModel.RouteType.is_(None), RouteModel.RouteType != ROUTE_CAMPAIGN),
+    ).all()
+    if data.from_route_id is not None:
+        src = db.query(RouteModel).filter(RouteModel.RouteId == data.from_route_id, in_route).first()
+        if src is not None and _is_campaign(src):
+            _assert_campaign_rules(db, current_user, src)
+            origins.append(src)
     origins = [o for o in origins if dest is None or o.RouteId != dest.RouteId]
     already_in_dest = dest is not None and db.query(RoutePdvModel).filter(
         RoutePdvModel.RouteId == dest.RouteId, RoutePdvModel.PdvId == pdv.PdvId).first() is not None
@@ -2332,7 +2339,7 @@ def move_pdv_to_route(
         last = db.query(func.max(RoutePdvModel.SortOrder)).filter(RoutePdvModel.RouteId == dest.RouteId).scalar()
         order = (last + 1) if last is not None else 0
         db.add(RoutePdvModel(RouteId=dest.RouteId, PdvId=pdv.PdvId, SortOrder=order, Priority=3))
-        if dest.AssignedUserId is not None:
+        if dest.AssignedUserId is not None and not to_campaign:
             pdv.AssignedUserId = dest.AssignedUserId
         for (rd_id,) in db.query(RouteDayModel.RouteDayId).filter(
                 RouteDayModel.RouteId == dest.RouteId, RouteDayModel.WorkDate >= today).all():

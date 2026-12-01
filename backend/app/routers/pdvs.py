@@ -463,19 +463,25 @@ def admin_list_pdvs(
             .distinct()
             .all()
         }
-        # Ruta regular vigente de cada PDV (para cambiarla desde Gestión)
-        regular_route = {
-            pid: (rid, name)
-            for pid, rid, name in db.query(RoutePdvModel.PdvId, RouteModel.RouteId, RouteModel.Name)
+        # Ruta vigente de cada PDV (para cambiarla desde Gestión): la regular manda; si no
+        # tiene, la campaña activa (ej. cadenas de Martín) — RouteIsCampaign lo distingue.
+        regular_route = {}
+        for pid, rid, name, rtype, active in (
+            db.query(RoutePdvModel.PdvId, RouteModel.RouteId, RouteModel.Name, RouteModel.RouteType, RouteModel.IsActive)
             .join(RouteModel, RouteModel.RouteId == RoutePdvModel.RouteId)
             .filter(
                 RoutePdvModel.PdvId.in_(page_ids),
-                or_(RouteModel.RouteType.is_(None), RouteModel.RouteType != "campaign"),
                 or_(RouteModel.EndDate.is_(None), RouteModel.EndDate >= date.today()),
             )
-            .order_by(RouteModel.RouteId.desc())
+            .order_by(RouteModel.RouteId)
             .all()
-        }
+        ):
+            camp = rtype == "campaign"
+            if camp and not active:
+                continue
+            prev = regular_route.get(pid)
+            if prev is None or (prev[2] and not camp):
+                regular_route[pid] = (rid, name, camp)
         tm_ids = {pdv.AssignedUserId for pdv in items if pdv.AssignedUserId}
         if tm_ids:
             tm_names = dict(
@@ -490,7 +496,7 @@ def admin_list_pdvs(
         item["VisitCount"] = cnt
         item["LastVisit"] = last.isoformat() if last else None
         item["HasRoute"] = pdv.PdvId in routed_ids
-        item["RouteId"], item["RouteName"] = regular_route.get(pdv.PdvId, (None, None))
+        item["RouteId"], item["RouteName"], item["RouteIsCampaign"] = regular_route.get(pdv.PdvId, (None, None, False))
         item["HasCoords"] = pdv.Lat is not None and pdv.Lon is not None
         item["TradeMarketerName"] = tm_names.get(pdv.AssignedUserId) if pdv.AssignedUserId else None
     return make_page(out, total, p)

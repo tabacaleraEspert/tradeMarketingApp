@@ -280,7 +280,7 @@ export function POSManagement() {
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [transferIds, setTransferIds] = useState<number[] | null | undefined>(undefined); // undefined = cerrado, null = cartera completa
   const [selectingAll, setSelectingAll] = useState(false);
-  const [routePdv, setRoutePdv] = useState<{ id: number; name: string; routeId: number | null; routeName: string | null } | null>(null);
+  const [routePdv, setRoutePdv] = useState<{ id: number; name: string; routeId: number | null; routeName: string | null; routeIsCampaign?: boolean } | null>(null);
   const toggleSelected = (id: number, on: boolean) =>
     setSelectedIds((prev) => {
       const next = new Set(prev);
@@ -1298,12 +1298,13 @@ export function POSManagement() {
                       <button
                         type="button"
                         title="Cambiar de ruta"
-                        onClick={() => setRoutePdv({ id: Number(pos.id), name: pos.name, routeId: raw?.RouteId ?? null, routeName: raw?.RouteName ?? null })}
+                        onClick={() => setRoutePdv({ id: Number(pos.id), name: pos.name, routeId: raw?.RouteId ?? null, routeName: raw?.RouteName ?? null, routeIsCampaign: raw?.RouteIsCampaign })}
                         className={`max-w-full truncate text-left text-sm font-semibold px-2 py-1 border border-transparent hover:border-border rounded-lg cursor-pointer ${
                           raw?.RouteName ? "text-foreground" : "text-destructive"
                         }`}
                       >
                         {raw?.RouteName ?? "Sin ruta"}
+                        {raw?.RouteIsCampaign && <span className="ml-1 text-[10px] font-medium text-muted-foreground">(campaña)</span>}
                       </button>
                     );
                   })()}

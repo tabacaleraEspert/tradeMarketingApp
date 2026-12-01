@@ -67,7 +67,6 @@ def test_move_validaciones_y_permisos(client):
     p = _pdv_at(client, ch, -34.6, -58.4)
     reg = _route(client, a["UserId"])
     camp = _route(client, a["UserId"], "campaign", end=today_ar() + timedelta(days=30))
-    assert client.post("/routes/move-pdv", json={"pdv_id": p, "to_route_id": camp["RouteId"]}).status_code == 400
     assert client.post("/routes/move-pdv", json={"pdv_id": 99999999, "to_route_id": reg["RouteId"]}).status_code == 404
     assert client.post("/routes/move-pdv", json={"pdv_id": p, "to_route_id": 99999999}).status_code == 404
     h = _login(client, a["Email"])
@@ -75,3 +74,52 @@ def test_move_validaciones_y_permisos(client):
     outsider = _user(client, "territory_manager")
     ho = _login(client, outsider["Email"])
     assert client.post("/routes/move-pdv", json={"pdv_id": p, "to_route_id": reg["RouteId"]}, headers=ho).status_code == 403
+
+
+def test_manager_suma_y_mueve_pdv_en_campanas_de_su_equipo(client):
+    """01/12: el TM (Santiago) suma PDVs a las campañas de cadenas de su trade (Martín)
+    desde Gestión; sin exclusividad: no toca rutas regulares ni el dueño del PDV."""
+    tm = _user(client, "territory_manager")
+    rep = _user(client, "vendedor", manager_id=tm["UserId"])
+    owner = _user(client, "vendedor")
+    ch = client.post("/channels", json={"Name": f"MvCh_{_uid()}"}).json()["ChannelId"]
+    p = _pdv_at(client, ch, -34.6, -58.4)
+    end = today_ar() + timedelta(days=30)
+    c1, c2 = (_route(client, rep["UserId"], "campaign", end=end) for _ in range(2))
+    reg = _route(client, owner["UserId"])
+    assert client.post(f"/routes/{reg['RouteId']}/pdvs", json={"PdvId": p, "SortOrder": 0}).status_code == 201
+    client.patch(f"/pdvs/{p}", json={"AssignedUserId": owner["UserId"]})
+    h = _login(client, tm["Email"])
+
+    r = client.post("/routes/move-pdv", json={"pdv_id": p, "to_route_id": c1["RouteId"]}, headers=h)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"changed": True, "from": [], "to": c1["Name"]}
+    assert _order(c1["RouteId"]) == [p] and _order(reg["RouteId"]) == [p]
+
+    r = client.post("/routes/move-pdv", json={"pdv_id": p, "to_route_id": c2["RouteId"], "from_route_id": c1["RouteId"]}, headers=h)
+    assert r.json() == {"changed": True, "from": [c1["Name"]], "to": c2["Name"]}
+    assert _order(c1["RouteId"]) == [] and _order(c2["RouteId"]) == [p] and _order(reg["RouteId"]) == [p]
+    db = _db()
+    try:
+        assert db.query(PDVModel).get(p).AssignedUserId == owner["UserId"]
+    finally:
+        db.close()
+
+    # Un TM ajeno no puede
+    outsider = _user(client, "territory_manager")
+    ho = _login(client, outsider["Email"])
+    assert client.post("/routes/move-pdv", json={"pdv_id": p, "to_route_id": c1["RouteId"]}, headers=ho).status_code == 403
+
+
+def test_gestion_muestra_campana_si_no_hay_regular(client):
+    a = _user(client, "vendedor")
+    ch = client.post("/channels", json={"Name": f"MvCh_{_uid()}"}).json()["ChannelId"]
+    p = _pdv_at(client, ch, -34.6, -58.4)
+    camp = _route(client, a["UserId"], "campaign", end=today_ar() + timedelta(days=30))
+    assert client.post("/routes/move-pdv", json={"pdv_id": p, "to_route_id": camp["RouteId"]}).status_code == 200
+    item = next(i for i in client.get("/pdvs/admin-list", params={"q": "Mv_", "page_size": 200}).json()["items"] if i["PdvId"] == p)
+    assert (item["RouteId"], item["RouteName"], item["RouteIsCampaign"]) == (camp["RouteId"], camp["Name"], True)
+    # Pasarlo a una regular desde la campaña mostrada lo saca de la campaña
+    reg = _route(client, a["UserId"])
+    r = client.post("/routes/move-pdv", json={"pdv_id": p, "to_route_id": reg["RouteId"], "from_route_id": camp["RouteId"]})
+    assert r.json()["from"] == [camp["Name"]] and _order(camp["RouteId"]) == []

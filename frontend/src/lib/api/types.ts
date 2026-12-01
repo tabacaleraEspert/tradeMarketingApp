@@ -115,8 +115,9 @@ export interface AdminPdv extends Pdv {
   HasRoute: boolean;
   HasCoords: boolean;
   TradeMarketerName: string | null;  // DisplayName de AssignedUserId
-  RouteId: number | null;            // ruta regular vigente
+  RouteId: number | null;            // ruta regular vigente; si no hay, campaña activa
   RouteName: string | null;
+  RouteIsCampaign?: boolean;
 }
 
 // --- Product catalog ---
