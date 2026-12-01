@@ -374,6 +374,31 @@ class TestRouteDays:
         assert "routes" in data
         assert "unroutedPdvs" in data
 
+    def test_map_overview_zona_de_ruta_o_del_trade(self, client, channel):
+        """El filtro Zona del mapa usaba BejermanZone (casi siempre vacía → solo
+        aparecía "Litoral"). Ahora: zona de la ruta; si no, la del trade."""
+        z_ruta = client.post("/zones", json={"Name": f"ZR_{_uid()}"}).json()
+        z_trade = client.post("/zones", json={"Name": f"ZT_{_uid()}"}).json()
+        u = _make_user(client)
+        assert client.patch(f"/users/{u['UserId']}", json={"ZoneId": z_trade["ZoneId"]}).status_code == 200
+
+        def ruta_con_pdv(zone_id=None):
+            r = _make_route(client, assigned_user_id=u["UserId"])
+            if zone_id:
+                assert client.patch(f"/routes/{r['RouteId']}", json={"ZoneId": zone_id}).status_code == 200
+            p = client.post("/pdvs", json={"Name": f"P_{_uid()}", "ChannelId": channel["ChannelId"], "IsActive": True,
+                                            "Address": "Av. Corrientes 1234", "City": "CABA",
+                                            "Lat": -34.6, "Lon": -58.4}).json()
+            client.post(f"/routes/{r['RouteId']}/pdvs", json={"PdvId": p["PdvId"], "SortOrder": 0, "Priority": 3})
+            return r
+
+        propia = ruta_con_pdv(z_ruta["ZoneId"])
+        heredada = ruta_con_pdv()
+        rutas = {r["routeId"]: r for r in client.get("/routes/map-overview").json()["routes"]}
+        assert rutas[propia["RouteId"]]["zoneName"] == z_ruta["Name"]
+        assert rutas[heredada["RouteId"]]["zoneName"] == z_trade["Name"]
+        assert rutas[heredada["RouteId"]]["pdvs"][0]["city"] == "CABA"
+
 
 class TestRouteDaysWithVisits:
     """29/10 prod: cambiar frecuencia con el día de hoy ya empezado → 500 (FK Visit.RouteDayId)."""

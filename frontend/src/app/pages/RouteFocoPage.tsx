@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect } from "react";
+import { useState, useMemo, useEffect, useRef } from "react";
 import { useNavigate, useLocation } from "react-router";
 import { Card, CardContent } from "../components/ui/card";
 import { Badge } from "../components/ui/badge";
@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { useRouteDayPdvsForDate, routeDayPdvToPointOfSaleUI, useRoutes, usePdvs } from "@/lib/api";
 import { useJsApiLoader, GoogleMap, MarkerF, PolylineF } from "@react-google-maps/api";
+import { useLiveLocation, MyLocationLayer, CenterOnMeButton } from "../components/map/MyLocation";
 import { DateSelector } from "../components/DateSelector";
 import { getCurrentUser } from "../lib/auth";
 import { useSelectedDate } from "../lib/SelectedDateContext";
@@ -63,6 +64,36 @@ export function RouteFocoPage() {
   const { selectedDate, setSelectedDate, goToToday, isToday } = useSelectedDate();
   const [isDateSelectorOpen, setIsDateSelectorOpen] = useState(false);
 
+  // Punto azul "estás acá": solo con el mapa abierto (pedido de Rodri, 30/11:
+  // los chicos se pierden en zonas nuevas).
+  const { location: myLocation, denied: locationDenied } = useLiveLocation(viewMode === "map");
+  const mapRef = useRef<google.maps.Map | null>(null);
+  const centerOnMe = () => {
+    if (!mapRef.current || !myLocation) return;
+    mapRef.current.panTo({ lat: myLocation.lat, lng: myLocation.lng });
+    if ((mapRef.current.getZoom() ?? 0) < 16) mapRef.current.setZoom(16);
+  };
+
+  // Encuadre de la ruta: una sola vez por apertura del mapa, cuando ya hay
+  // puntos (los datos pueden llegar después de montar el mapa).
+  const fittedRef = useRef(false);
+  const fitToRoute = () => {
+    const m = mapRef.current;
+    if (!m || fittedRef.current) return;
+    const pts = filteredPOSRef.current.filter((p) => p.lat !== 0 && p.lng !== 0);
+    if (pts.length === 0) return;
+    fittedRef.current = true;
+    if (pts.length === 1) {
+      m.setCenter({ lat: pts[0].lat, lng: pts[0].lng });
+      m.setZoom(15);
+    } else {
+      const b = new google.maps.LatLngBounds();
+      pts.forEach((p) => b.extend({ lat: p.lat, lng: p.lng }));
+      m.fitBounds(b, 40);
+    }
+  };
+  const filteredPOSRef = useRef<{ lat: number; lng: number }[]>([]);
+
   const completedPdvId = (location.state as { completedPdvId?: number } | null)?.completedPdvId;
 
   const isAdmin = ["admin", "regional_manager", "territory_manager"].includes(currentUser.role);
@@ -94,6 +125,10 @@ export function RouteFocoPage() {
       return matchesSearch && matchesStatus;
     });
   }, [pointsOfSale, searchTerm, statusFilter]);
+  filteredPOSRef.current = filteredPOS;
+  // Otro día = otra ruta: se vuelve a encuadrar.
+  useEffect(() => { fittedRef.current = false; }, [selectedDate]);
+  useEffect(() => { fitToRoute(); }, [filteredPOS]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Find next PDV to visit (first pending after the last completed)
   const nextPdv = useMemo(() => {
@@ -273,29 +308,37 @@ export function RouteFocoPage() {
           )}
         </div>
       ) : (
-        <div className="h-[calc(100vh-280px)]">
+        <div className="h-[calc(100vh-280px)] relative">
           {!GOOGLE_MAPS_KEY || !mapsLoaded ? (
             <div className="h-full bg-muted flex items-center justify-center">
               <p className="text-muted-foreground">Cargando mapa...</p>
             </div>
           ) : (() => {
             const pdvsWithCoords = filteredPOS.filter((p) => p.lat !== 0 && p.lng !== 0);
-            const center = pdvsWithCoords.length > 0
-              ? {
-                  lat: pdvsWithCoords.reduce((s, p) => s + p.lat, 0) / pdvsWithCoords.length,
-                  lng: pdvsWithCoords.reduce((s, p) => s + p.lng, 0) / pdvsWithCoords.length,
-                }
-              : { lat: -34.6, lng: -58.45 };
             const path = pdvsWithCoords.map((p) => ({ lat: p.lat, lng: p.lng }));
 
+            // Sin `center`/`zoom` como props: con un objeto nuevo en cada render
+            // el mapa volvía solo al centro cada vez que se actualizaba la
+            // pantalla. Se encuadra una vez, al cargar.
             return (
               <GoogleMap
                 mapContainerStyle={{ width: "100%", height: "100%" }}
-                center={center}
-                zoom={pdvsWithCoords.length <= 1 ? 15 : 13}
+                onLoad={(m) => {
+                  mapRef.current = m;
+                  fittedRef.current = false;
+                  m.setCenter({ lat: -34.6, lng: -58.45 });
+                  m.setZoom(12);
+                  fitToRoute();
+                }}
+                onUnmount={() => { mapRef.current = null; }}
                 options={{
                   disableDefaultUI: true,
                   zoomControl: true,
+                  // Al costado: abajo la leyenda tapaba el botón "−".
+                  zoomControlOptions: { position: google.maps.ControlPosition.RIGHT_CENTER },
+                  // Un dedo para mover el mapa (antes pedía dos y parecía trabado).
+                  gestureHandling: "greedy",
+                  clickableIcons: false,
                   styles: [
                     { featureType: "poi", stylers: [{ visibility: "off" }] },
                     { featureType: "transit", stylers: [{ visibility: "off" }] },
@@ -345,9 +388,15 @@ export function RouteFocoPage() {
                     />
                   );
                 })}
+
+                <MyLocationLayer location={myLocation} />
               </GoogleMap>
             );
           })()}
+
+          {GOOGLE_MAPS_KEY && mapsLoaded && (
+            <CenterOnMeButton onClick={centerOnMe} disabled={!myLocation} denied={locationDenied} />
+          )}
 
           {/* Map legend overlay */}
           <div className="relative -mt-12 mx-4 mb-2 z-10">

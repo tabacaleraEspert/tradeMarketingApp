@@ -494,6 +494,7 @@ def _map_pdv_dict(row, ch_map: dict) -> dict:
         "pdvId": row.PdvId,
         "name": row.Name,
         "address": row.Address or row.City or "",
+        "city": row.City or "",
         "lat": float(row.Lat) if row.Lat is not None else None,
         "lon": float(row.Lon) if row.Lon is not None else None,
         "channel": ch_map.get(row.ChannelId, row.Channel or ""),
@@ -547,9 +548,21 @@ def _build_map_overview(db: Session, current_user) -> dict:
     # Batch-load all assigned users (1 query instead of N)
     user_ids = {r.AssignedUserId for r in routes if r.AssignedUserId}
     user_name_map: dict[int, str] = {}
+    user_zone_map: dict[int, int] = {}
     if user_ids:
         users = db.query(UserModel).filter(UserModel.UserId.in_(user_ids)).all()
         user_name_map = {u.UserId: u.DisplayName for u in users}
+        user_zone_map = {u.UserId: u.ZoneId for u in users if u.ZoneId}
+
+    # Zona para filtrar el mapa: la de la ruta; si no tiene, la del trade
+    # asignado; si tampoco, la de Bejerman (casi nunca cargada: por eso antes
+    # el filtro solo ofrecía "Litoral").
+    from ..models.zone import Zone as ZoneModel
+    zone_names = dict(db.query(ZoneModel.ZoneId, ZoneModel.Name).all())
+
+    def _zone_name(r) -> str | None:
+        zid = r.ZoneId or user_zone_map.get(r.AssignedUserId)
+        return zone_names.get(zid) or getattr(r, "BejermanZone", None) or None
 
     route_list = []
     for r in routes:
@@ -561,6 +574,7 @@ def _build_map_overview(db: Session, current_user) -> dict:
             "name": r.Name,
             "assignedUserName": user_name_map.get(r.AssignedUserId) if r.AssignedUserId else None,
             "bejermanZone": getattr(r, "BejermanZone", None),
+            "zoneName": _zone_name(r),
             "frequencyType": getattr(r, "FrequencyType", None),
             "frequencyConfig": getattr(r, "FrequencyConfig", None),
             "pdvs": pdv_list,

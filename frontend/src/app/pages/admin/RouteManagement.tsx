@@ -5,6 +5,7 @@ import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Badge } from "../../components/ui/badge";
 import { Modal } from "../../components/ui/modal";
+import { MultiSelect } from "../../components/ui/multi-select";
 import {
   Plus,
   MapPin,
@@ -102,6 +103,7 @@ interface MapRoutePdv {
   pdvId: number;
   name: string;
   address: string;
+  city?: string;
   lat: number | null;
   lon: number | null;
   channel: string;
@@ -113,6 +115,8 @@ interface MapRoute {
   name: string;
   assignedUserName: string | null;
   bejermanZone: string | null;
+  /** Zona de la ruta, o la del trade asignado, o la de Bejerman (backend). */
+  zoneName?: string | null;
   frequencyType: string | null;
   frequencyConfig: string | null;
   pdvs: MapRoutePdv[];
@@ -256,11 +260,15 @@ export function RouteManagement() {
   const [unroutedPdvs, setUnroutedPdvs] = useState<MapRoutePdv[]>([]);
   const [mapLoading, setMapLoading] = useState(false);
   // Map filters
-  const [mapFilterTM, setMapFilterTM] = useState<string>("all");
-  const [mapFilterZone, setMapFilterZone] = useState<string>("all");
+  // Multi-selección: vacío = sin filtro. El mapa no dibuja nada hasta que hay
+  // algún filtro: con las ~230 rutas juntas el celular se colgaba (Rodri, 30/11).
+  const [mapFilterTM, setMapFilterTM] = useState<string[]>([]);
+  const [mapFilterZone, setMapFilterZone] = useState<string[]>([]);
+  // Búsqueda propia del mapa: la de la lista es server-side y no mira direcciones.
+  const [mapSearch, setMapSearch] = useState("");
   const [mapFilterFreq, setMapFilterFreq] = useState<string>("all");
   const [hiddenRoutes, setHiddenRoutes] = useState<Set<number>>(new Set());
-  const [showUnrouted, setShowUnrouted] = useState(true);
+  const [showUnrouted, setShowUnrouted] = useState(false);
   const [showPolygons, setShowPolygons] = useState(true);
   const [showLines, setShowLines] = useState(true);
 
@@ -326,7 +334,8 @@ export function RouteManagement() {
     preventGoogleFontsLoading: true,
   });
 
-  // Load map data
+  // Load map data: una vez por entrada al mapa (antes se rebajaba entero en
+  // cada refetch de la lista, p. ej. al tipear en el buscador).
   useEffect(() => {
     if (viewMode === "map") {
       // Spinner solo en la 1ª carga: los refetch (búsqueda, mutaciones) no desmontan el mapa
@@ -339,7 +348,8 @@ export function RouteManagement() {
         .catch(() => toast.error("Error al cargar datos del mapa"))
         .finally(() => setMapLoading(false));
     }
-  }, [viewMode, routes]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewMode]);
 
   // Color map for routes
   const routeColorMap = useMemo(() => {
@@ -351,30 +361,45 @@ export function RouteManagement() {
   }, [mapRoutes]);
 
   // Unique TM names and zones for filters
+  // Con zonas elegidas, el selector de trades ofrece solo los de esas zonas
+  // (más los ya elegidos, para poder destildarlos).
   const uniqueTMs = useMemo(() => {
-    const names = new Set<string>();
-    mapRoutes.forEach((r) => { if (r.assignedUserName) names.add(r.assignedUserName); });
+    const zns = new Set(mapFilterZone);
+    const names = new Set<string>(mapFilterTM);
+    mapRoutes.forEach((r) => {
+      if (!r.assignedUserName) return;
+      if (zns.size && !zns.has(r.zoneName ?? r.bejermanZone ?? "")) return;
+      names.add(r.assignedUserName);
+    });
     return Array.from(names).sort();
-  }, [mapRoutes]);
+  }, [mapRoutes, mapFilterZone, mapFilterTM]);
 
   const uniqueZones = useMemo(() => {
     const z = new Set<string>();
-    mapRoutes.forEach((r) => { if (r.bejermanZone) z.add(r.bejermanZone); });
+    mapRoutes.forEach((r) => { const zn = r.zoneName ?? r.bejermanZone; if (zn) z.add(zn); });
     return Array.from(z).sort();
   }, [mapRoutes]);
 
   // Rutas que pasan los filtros (incluida la búsqueda de la lista: si se buscó
   // "Seba", el mapa muestra solo lo de Seba).
+  // La búsqueda también mira dirección, localidad y nombre de los PDVs de la ruta.
+  const mapHasFilter =
+    mapSearch.trim() !== "" || mapFilterTM.length > 0 || mapFilterZone.length > 0 || mapFilterFreq !== "all";
   const filteredMapRoutes = useMemo(() => {
-    const q = searchQ.trim().toLowerCase();
+    if (!mapHasFilter) return [];
+    const q = mapSearch.trim().toLowerCase();
+    const tms = new Set(mapFilterTM);
+    const zns = new Set(mapFilterZone);
     return mapRoutes.filter((r) => {
-      if (q && ![r.name, r.assignedUserName, r.bejermanZone].some((v) => v?.toLowerCase().includes(q))) return false;
-      if (mapFilterTM !== "all" && r.assignedUserName !== mapFilterTM) return false;
-      if (mapFilterZone !== "all" && r.bejermanZone !== mapFilterZone) return false;
+      const zn = r.zoneName ?? r.bejermanZone;
+      if (q && ![r.name, r.assignedUserName, zn].some((v) => v?.toLowerCase().includes(q))
+        && !r.pdvs.some((p) => [p.address, p.city, p.name].some((v) => v?.toLowerCase().includes(q)))) return false;
+      if (tms.size && !(r.assignedUserName && tms.has(r.assignedUserName))) return false;
+      if (zns.size && !(zn && zns.has(zn))) return false;
       if (mapFilterFreq !== "all" && r.frequencyType !== mapFilterFreq) return false;
       return true;
     });
-  }, [mapRoutes, searchQ, mapFilterTM, mapFilterZone, mapFilterFreq]);
+  }, [mapRoutes, mapHasFilter, mapSearch, mapFilterTM, mapFilterZone, mapFilterFreq]);
 
   const visibleRoutes = useMemo(
     () => filteredMapRoutes.filter((r) => !hiddenRoutes.has(r.routeId)),
@@ -403,7 +428,7 @@ export function RouteManagement() {
   // PDVs sin ruta: solo los del área de las rutas filtradas (+~3 km), no el país.
   const visibleUnrouted = useMemo(() => {
     const box = pointsBox(filteredMapPts, 0.03);
-    if (!box) return unroutedPdvs;
+    if (!box) return [];
     return unroutedPdvs.filter((p) => inBox({ lat: p.lat!, lng: p.lon! }, box));
   }, [unroutedPdvs, filteredMapPts]);
 
@@ -420,7 +445,7 @@ export function RouteManagement() {
           <h1 className="text-3xl font-bold text-foreground mb-1">Rutas Foco</h1>
           <p className="text-muted-foreground">{routeActiveTab === "board" ? "Planificación semanal por trade: qué ruta hace cada uno, cada día" : routeActiveTab === "data" ? "Analytics y cumplimiento de rutas" : "Configurar rutas y asignaciones"}</p>
         </div>
-        <div className="flex items-center gap-2 bg-muted rounded-lg p-1">
+        <div className="flex flex-wrap items-center gap-2 bg-muted rounded-lg p-1 max-w-full">
           {canSeeBoard && (
             <button onClick={() => setRouteActiveTab("board")} className={`flex items-center gap-1.5 px-4 py-2 rounded-md text-sm font-medium transition-colors ${routeActiveTab === "board" ? "bg-background shadow text-foreground" : "text-muted-foreground hover:text-foreground"}`}>
               <LayoutGrid size={16} /> Tablero
@@ -441,9 +466,9 @@ export function RouteManagement() {
         <RouteAnalyticsView analytics={routeAnalytics} loading={routeAnalyticsLoading} />
       ) : (<>
       {/* Original config content */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div />
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
           {/* View Toggle */}
           <div className="flex rounded-lg border border-border overflow-hidden">
             <button
@@ -564,33 +589,15 @@ export function RouteManagement() {
               <div className="grid grid-cols-2 md:grid-cols-6 gap-3 items-end">
                 <div className="col-span-2 md:col-span-1">
                   <label className="block text-xs font-medium text-muted-foreground mb-1">Buscar</label>
-                  <SearchInput value={searchQ} onChange={setSearchQ} placeholder="Ruta, trade o zona..." />
+                  <SearchInput value={mapSearch} onChange={setMapSearch} placeholder="Ruta, trade, zona o dirección..." />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-muted-foreground mb-1">Trade Marketer</label>
-                  <select
-                    className="w-full px-2.5 py-1.5 text-sm border border-border rounded-lg focus:ring-2 focus:ring-espert-gold"
-                    value={mapFilterTM}
-                    onChange={(e) => setMapFilterTM(e.target.value)}
-                  >
-                    <option value="all">Todos</option>
-                    {uniqueTMs.map((name) => (
-                      <option key={name} value={name}>{name}</option>
-                    ))}
-                  </select>
+                  <MultiSelect options={uniqueTMs} selected={mapFilterTM} onChange={setMapFilterTM} placeholder="Todos" />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-muted-foreground mb-1">Zona</label>
-                  <select
-                    className="w-full px-2.5 py-1.5 text-sm border border-border rounded-lg focus:ring-2 focus:ring-espert-gold"
-                    value={mapFilterZone}
-                    onChange={(e) => setMapFilterZone(e.target.value)}
-                  >
-                    <option value="all">Todas</option>
-                    {uniqueZones.map((z) => (
-                      <option key={z} value={z}>{z}</option>
-                    ))}
-                  </select>
+                  <MultiSelect options={uniqueZones} selected={mapFilterZone} onChange={setMapFilterZone} placeholder="Todas" />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-muted-foreground mb-1">Frecuencia</label>
@@ -640,6 +647,15 @@ export function RouteManagement() {
                     {mapLoading ? "Cargando mapa..." : "Configurar Google Maps API Key"}
                   </div>
                 ) : (
+                  <div className="relative">
+                  {!mapHasFilter && (
+                    <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
+                      <div className="bg-background/95 border border-border rounded-lg shadow px-4 py-3 text-sm text-center max-w-xs">
+                        <p className="font-semibold text-foreground">Elegí trade, zona o buscá</p>
+                        <p className="text-xs text-muted-foreground mt-1">El mapa muestra solo las rutas filtradas ({mapRoutes.length} en total).</p>
+                      </div>
+                    </div>
+                  )}
                   <GoogleMap
                     mapContainerStyle={{ width: "100%", height: "600px", borderRadius: "0.5rem" }}
                     center={DEFAULT_MAP_CENTER}
@@ -733,6 +749,7 @@ export function RouteManagement() {
                       );
                     })}
                   </GoogleMap>
+                  </div>
                 )}
               </CardContent>
             </Card>
@@ -742,6 +759,9 @@ export function RouteManagement() {
               <CardContent className="p-4">
                 <h4 className="text-sm font-semibold text-foreground mb-3">Rutas ({visibleRoutes.length})</h4>
                 <div className="space-y-1 max-h-[520px] overflow-y-auto">
+                  {!mapHasFilter && (
+                    <p className="text-xs text-muted-foreground">Elegí un filtro para listar rutas.</p>
+                  )}
                   {filteredMapRoutes.map((route) => {
                     const color = routeColorMap.get(route.routeId) || "#A48242";
                     const pdvCount = route.pdvs.filter((p) => p.lat != null).length;
@@ -818,7 +838,7 @@ export function RouteManagement() {
                     )}% de PDVs con ruta asignada
                   </p>
 
-                  {showUnrouted && unroutedPdvs.length > 0 && (
+                  {showUnrouted && visibleUnrouted.length > 0 && (
                     <div className="flex items-center gap-1.5 mt-1">
                       <span className="w-2.5 h-2.5 rounded-full bg-gray-400/50 inline-block" />
                       <span className="text-[10px] text-muted-foreground">
