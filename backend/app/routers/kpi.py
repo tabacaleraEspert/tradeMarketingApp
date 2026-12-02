@@ -31,11 +31,14 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ..auth import get_current_user, require_role
+from .. import database
 from ..config import settings
 from ..database import SessionLocal, get_db
 from ..hierarchy import visible_user_ids
 from ..models import (
     User as UserModel,
+    UserRole as UserRoleModel,
+    Role as RoleModel,
     PDV as PDVModel,
     Product as ProductModel,
     Route as RouteModel,
@@ -199,6 +202,7 @@ def _invalidate_kpi_cache() -> None:
     _KPI_VARIABLE_CACHE.clear()
     _TMR_CACHE.clear()
     _TMR_SHARED.clear()
+    _TMR_TEAM_SHARED.clear()
 
 
 # Cache TTL de las respuestas del Tablero TMR (`/kpi/tmr/*`). Mismo esquema
@@ -253,6 +257,57 @@ def _tmr_routes_and_pdvs(db: Session, scope: list[int], year: int, month: int, d
         lambda: tmr.build_routes_and_pdvs(db, scope, year, month, date_from, date_to),
         lock_timeout=10.0,
     )
+
+
+# `team`: Inteligencia lo pide dos veces a la vez (dos secciones de la misma
+# pantalla) y contra la S0 dos cálculos juntos tardaban ~10 s cada uno. Caché
+# compartido entre workers: el segundo pedido espera al primero y usa su
+# resultado. Vencido (10 min) se sirve hasta 1 h más mientras se recalcula
+# atrás, y `prewarm_tmr_team` lo deja armado en horario laboral. El cálculo usa
+# sesión propia porque puede correr en un thread sin request.
+_TMR_TEAM_SHARED = SharedTTLCache(
+    "tablero-tmr-team",
+    ttl_seconds=_TMR_CACHE_TTL_SECONDS,
+    stale_seconds=3600.0,
+    namespace=f"{settings.resolved_database_url}|{_file_version(tmr.__file__)}",
+)
+
+
+def _tmr_team(scope: list[int], year: int, month: int, date_from, date_to) -> dict:
+    scope = sorted(scope)
+
+    def build():
+        db = database.SessionLocal()
+        try:
+            return tmr.build_team(db, scope, year, month, date_from, date_to)
+        finally:
+            db.close()
+
+    return _TMR_TEAM_SHARED.get_or_build(
+        ("team", tuple(scope), year, month, date_from, date_to), build, lock_timeout=12.0,
+    )
+
+
+def prewarm_tmr_team() -> None:
+    """Deja armado el equipo del mes actual para el scope admin (lo que abre
+    Inteligencia por defecto). Lo vigente no se recalcula."""
+    db = database.SessionLocal()
+    try:
+        admin = (
+            db.query(UserModel)
+            .join(UserRoleModel, UserRoleModel.UserId == UserModel.UserId)
+            .join(RoleModel, RoleModel.RoleId == UserRoleModel.RoleId)
+            .filter(RoleModel.Name == "admin", UserModel.IsActive == True)
+            .order_by(UserModel.UserId)
+            .first()
+        )
+        if admin is None:
+            return
+        scope = _tmr_scope(db, admin, None)
+    finally:
+        db.close()
+    now = datetime.now(BUSINESS_TZ)
+    _tmr_team(scope, now.year, now.month, None, None)
 
 
 def _get_cached_kpi_row(user_id: int, year: int, month: int) -> dict | None:
@@ -392,10 +447,7 @@ def get_tmr_team(
     arbitrario — el filtro de período de Inteligencia. Aplica a los cuatro
     recursos `/tmr/*`."""
     scope = _tmr_scope(db, current_user, None)
-    return _tmr_cached(
-        ("team", tuple(scope), year, month, date_from, date_to),
-        lambda: tmr.build_team(db, scope, year, month, date_from, date_to),
-    )
+    return _tmr_team(scope, year, month, date_from, date_to)
 
 
 @router.get("/tmr/routes")

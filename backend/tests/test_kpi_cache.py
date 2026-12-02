@@ -303,17 +303,42 @@ def test_tmr_team_segunda_llamada_no_recomputa(client, db, monkeypatch):
     assert second.json() == first.json()
 
 
-def test_tmr_team_ttl_vencido_recomputa(client, db, monkeypatch):
+def test_tmr_team_vencido_se_sirve_y_recalcula_atras(client, db, monkeypatch):
+    """Pasado el TTL se devuelve YA lo guardado y el recálculo queda lanzado
+    atrás; pasado también el margen de vencido, se recalcula en el pedido."""
+    from app.routers import kpi as K
     user, _ = _user_with_role(db, "vendedor")
     _cobertura_setup(db, user, TODAY.year, TODAY.month)
 
     calls = []
     _spy_build_team(monkeypatch, calls)
+    params = {"year": TODAY.year, "month": TODAY.month}
+    first = client.get("/kpi/tmr/team", params=params)
+    assert first.status_code == 200
+    (key, (written_at, _value)), = K._TMR_TEAM_SHARED._memory.items()
 
-    assert client.get("/kpi/tmr/team", params={"year": TODAY.year, "month": TODAY.month}).status_code == 200
-    monkeypatch.setattr("app.routers.kpi._TMR_CACHE_TTL_SECONDS", -1.0)
-    assert client.get("/kpi/tmr/team", params={"year": TODAY.year, "month": TODAY.month}).status_code == 200
+    refreshed = []
+    monkeypatch.setattr(K._TMR_TEAM_SHARED, "_refresh_in_background", lambda k, build, timeout: refreshed.append(k))
+    monkeypatch.setattr(K._TMR_TEAM_SHARED, "_clock", lambda: written_at + K._TMR_TEAM_SHARED.ttl_seconds + 60)
+    second = client.get("/kpi/tmr/team", params=params)
+    assert second.json() == first.json()
+    assert refreshed == [key] and len(calls) == 1
+
+    monkeypatch.setattr(K._TMR_TEAM_SHARED, "_clock",
+                        lambda: written_at + K._TMR_TEAM_SHARED.ttl_seconds + K._TMR_TEAM_SHARED.stale_seconds + 60)
+    assert client.get("/kpi/tmr/team", params=params).status_code == 200
     assert len(calls) == 2
+
+
+def test_prewarm_tmr_team_deja_armado_el_mes_actual(client, db, monkeypatch):
+    from app.routers import kpi as K
+    calls = []
+    _spy_build_team(monkeypatch, calls)
+    K.prewarm_tmr_team()
+    assert len(calls) == 1
+    now = K.datetime.now(K.BUSINESS_TZ)
+    assert client.get("/kpi/tmr/team", params={"year": now.year, "month": now.month}).status_code == 200
+    assert len(calls) == 1  # el admin lo encuentra armado
 
 
 def test_tmr_cache_invalidado_por_invalidate(client, db, monkeypatch):

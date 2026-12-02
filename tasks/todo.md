@@ -410,3 +410,7 @@ Causa: `_REPORTS_CACHE` es TTLCache 10 min por worker (4 workers) y hay ~5 entra
 - [x] `/reports/perfect-store?top=` y `/reports/smart-alerts?top=`: solo lo que se muestra; prewarm calienta esas variantes
 - Cambios de comportamiento aceptados: contador de PDVs activos puede tener hasta 30 min de atraso (caché del resumen)
 - [ ] Medir Dashboard/Reportes/TMR con uso real
+
+### 7. Inteligencia: `/kpi/tmr/team` (2026-12-02)
+- [x] Dos pedidos simultáneos calculaban dos veces (~10 s c/u). Caché compartido `_TMR_TEAM_SHARED` (TTL 10 min, vencido hasta 1 h con recálculo atrás) + prewarm scope admin mes actual
+- Limitaciones conocidas (revisión): invalidación solo efectiva en el worker que la corre (ya pasaba); lock único por caché; prewarm asume admin de un solo rol

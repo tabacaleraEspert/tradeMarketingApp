@@ -569,6 +569,13 @@ def _prewarm_intelligence_on_startup() -> None:
                     reports.prewarm_admin_reports()
             except Exception:
                 log.exception("No se pudieron precalentar los reportes del dashboard")
+            # Equipo de Inteligencia (mes actual, scope admin).
+            try:
+                if 7 <= datetime.now(BUSINESS_TZ).hour < 21:
+                    from .routers import kpi
+                    kpi.prewarm_tmr_team()
+            except Exception:
+                log.exception("No se pudo precalentar el equipo de Inteligencia")
             time.sleep(_GERENCIAL_PREWARM_EVERY_SECONDS)
 
     threading.Thread(target=run, daemon=True, name="intel-prewarm").start()

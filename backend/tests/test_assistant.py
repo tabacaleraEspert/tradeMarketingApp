@@ -671,6 +671,7 @@ def test_tablero_rutas_y_comportamiento_corren_sobre_los_handlers(db, world):
     from app.routers import kpi as K
     K._TMR_CACHE.clear()
     K._TMR_SHARED.clear()
+    K._TMR_TEAM_SHARED.clear()
 
     team = json.loads(_run(db, a, "get_tablero_tmr", **rango))
     assert "equipo" in team and team["universo"] == "rutas foco vigentes"
