@@ -50,7 +50,7 @@ def test_perfect_store_cacheado(client):
     from app.routers import reports as r
     first = client.get("/reports/perfect-store")
     assert first.status_code == 200
-    assert r._REPORTS_SHARED.get(("perfect_store_scores",)) is not None
+    assert r._REPORTS_SHARED.get(("perfect_store_scores", None)) is not None
     assert len(r._REPORTS_CACHE._data) == 0  # admin no usa el cache por usuario
     second = client.get("/reports/perfect-store")
     assert second.status_code == 200
@@ -62,7 +62,7 @@ def test_admin_vencido_se_sirve_y_recalcula_atras(client, monkeypatch):
     cálculo) y el recálculo queda lanzado en segundo plano."""
     from app.routers import reports as r
     assert client.get("/reports/smart-alerts").status_code == 200
-    key = ("smart_alerts",)
+    key = ("smart_alerts", None)
     written_at, value = r._REPORTS_SHARED._memory[key]
 
     refreshed = []
@@ -85,10 +85,10 @@ def test_prewarm_deja_armado_lo_que_abre_el_dashboard(client, monkeypatch):
         ("report_summary", now.year, now.month),
         ("vendor_ranking", now.year, now.month),
         ("channel_coverage", now.year, now.month),
-        ("perfect_store_scores",),
+        ("perfect_store_scores", 5),
         ("trending_report", 3),
         ("trending_report", 6),
-        ("smart_alerts",),
+        ("smart_alerts", 12),
         ("report_gps_alerts", 7, None),
     ):
         assert r._REPORTS_SHARED.get(key) is not None, key
@@ -97,8 +97,8 @@ def test_prewarm_deja_armado_lo_que_abre_el_dashboard(client, monkeypatch):
     calls = _spy(monkeypatch, r._REPORTS_SHARED)
     for path, params in (
         ("/reports/summary", {}), ("/reports/vendor-ranking", {}), ("/reports/channel-coverage", {}),
-        ("/reports/perfect-store", {}), ("/reports/trending", {"months": 3}),
-        ("/reports/smart-alerts", {}), ("/reports/gps-alerts", {"days": 7}),
+        ("/reports/perfect-store", {"top": 5}), ("/reports/trending", {"months": 3}),
+        ("/reports/smart-alerts", {"top": 12}), ("/reports/gps-alerts", {"days": 7}),
     ):
         assert client.get(path, params=params).status_code == 200
     assert calls == []
@@ -137,8 +137,22 @@ def test_recalculo_no_guarda_si_el_usuario_ya_no_es_admin(client, _db_session):
                      DisplayName="Ex admin", PasswordHash="x", IsActive=True)
     db.add(user)
     db.commit()
-    build = r._ADMIN_BUILDERS["smart_alerts"](user.UserId, {})
+    build = r._ADMIN_BUILDERS["smart_alerts"](user.UserId, {"top": None})
     with pytest.raises(RuntimeError):
         build()
     with pytest.raises(RuntimeError):
-        r._ADMIN_BUILDERS["smart_alerts"](10_000_000, {})()
+        r._ADMIN_BUILDERS["smart_alerts"](10_000_000, {"top": None})()
+
+
+def test_top_and_critical_equivale_a_la_lista_completa():
+    """Con `top`, lo que muestran las pantallas (los N mejores y los N primeros
+    críticos) sale igual que recortando la lista completa."""
+    from app.routers.reports import _top_and_critical
+    full = [{"pdvId": i, "score": s} for i, s in enumerate([95, 90, 80, 70, 60, 50, 39, 30, 20, 10, 5, 0, 0])]
+    cut = _top_and_critical(full, 5)
+    assert cut[:5] == full[:5]
+    assert [p for p in cut if p["score"] < 40][:5] == [p for p in full if p["score"] < 40][:5]
+    assert len(cut) == 10
+    # Todos críticos: no se duplican
+    low = [{"pdvId": i, "score": 10} for i in range(8)]
+    assert _top_and_critical(low, 5) == low[:5]

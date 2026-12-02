@@ -148,10 +148,10 @@ def prewarm_admin_reports() -> None:
         ("report_summary", ym),
         ("vendor_ranking", ym),
         ("channel_coverage", ym),
-        ("perfect_store_scores", {}),
+        ("perfect_store_scores", {"top": 5}),
         ("trending_report", {"months": 3}),   # Dashboard
         ("trending_report", {"months": 6}),   # Reportes
-        ("smart_alerts", {}),
+        ("smart_alerts", {"top": 12}),
         ("report_gps_alerts", {"days": 7, "user_id": None}),
     ):
         key = (name,) + tuple(params.values())
@@ -942,12 +942,21 @@ def territory_overview(
     }
 
 
+def _top_and_critical(results: list[dict], top: int) -> list[dict]:
+    """Los `top` primeros (ya vienen ordenados por score desc) más los primeros
+    `top` críticos (score < 40) que no estén ya entre ellos."""
+    head = results[:top]
+    critical = [r for r in results if r["score"] < 40][:top]
+    return head + [r for r in critical if r not in head]
+
+
 # ============================================================
 # PERFECT STORE SCORE
 # ============================================================
 @router.get("/perfect-store")
-@cached_report()
+@cached_report("top")
 def perfect_store_scores(
+    top: int | None = Query(default=None, ge=1, le=100, description="Solo los N mejores y los N primeros críticos"),
     db: Session = Depends(get_db),
     current_user: UserModel = Depends(get_current_user),
 ):
@@ -1075,7 +1084,11 @@ def perfect_store_scores(
     return {
         "summary": {"avgScore": avg, "perfect": perfect, "good": good, "needsWork": needs_work, "critical": critical, "total": len(results)},
         "byChannel": channel_avg,
-        "pdvs": results,
+        # `top`: las pantallas muestran el resumen, los N mejores y los N
+        # primeros críticos (score < 40), no los miles de PDVs. Se arma de modo
+        # que `pdvs[:N]` y `[p for p in pdvs if p.score < 40][:N]` den lo mismo
+        # que sobre la lista completa.
+        "pdvs": results if top is None else _top_and_critical(results, top),
     }
 
 
@@ -1163,8 +1176,9 @@ def trending_report(
 # SMART ALERTS
 # ============================================================
 @router.get("/smart-alerts")
-@cached_report()
+@cached_report("top")
 def smart_alerts(
+    top: int | None = Query(default=None, ge=1, le=500, description="Solo las N primeras alertas (los totales no cambian)"),
     db: Session = Depends(get_db),
     current_user: UserModel = Depends(get_current_user),
 ):
@@ -1300,7 +1314,7 @@ def smart_alerts(
         "high": sum(1 for a in alerts if a["severity"] == "high"),
         "medium": sum(1 for a in alerts if a["severity"] == "medium"),
         "low": sum(1 for a in alerts if a["severity"] == "low"),
-        "alerts": alerts,
+        "alerts": alerts if top is None else alerts[:top],
     }
 
 

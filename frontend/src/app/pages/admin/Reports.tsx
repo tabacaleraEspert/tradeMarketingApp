@@ -45,7 +45,7 @@ export function Reports() {
         reportsApi.vendorRanking(params),
         reportsApi.channelCoverage(params),
         reportsApi.trending({ months: 6 }),
-        reportsApi.perfectStore(),
+        reportsApi.perfectStore({ top: 5 }),
         reportsApi.avgTimeByTmPdv({ days: 90 }),
       ]);
       setSummary(s); setVendors(v); setChannels(c); setTrending(t); setPerfectStore(ps); setAvgTimeByTmPdv(atp);

@@ -403,3 +403,10 @@ Causa: `_REPORTS_CACHE` es TTLCache 10 min por worker (4 workers) y hay ~5 entra
 - Causa probable de la ráfaga de 1.353 pedidos: el Inicio viejo, abierto por un admin, precacheaba la ruta de todo el equipo.
 - [ ] Avisar a los vendedores (web/PWA): sin tocar el botón no hay datos sin señal
 - [ ] APK nueva: la instalada sigue con la descarga automática vieja
+
+### 6. Compresión + Dashboard admin sin listado completo de PDVs (2026-12-02)
+- [x] GZip en toda la API (Inicio admin 227 KB → 27 KB; home 5,5 s → 0,5 s medido por Davor)
+- [x] Dashboard admin: ya no baja los ~10.600 PDVs (22 pedidos); nombres de las 8 visitas recientes por `offline-bundle`, contador desde `summary.totalPdvs`
+- [x] `/reports/perfect-store?top=` y `/reports/smart-alerts?top=`: solo lo que se muestra; prewarm calienta esas variantes
+- Cambios de comportamiento aceptados: contador de PDVs activos puede tener hasta 30 min de atraso (caché del resumen)
+- [ ] Medir Dashboard/Reportes/TMR con uso real

@@ -1016,21 +1016,23 @@ export const reportsApi = {
       count: number;
       totalSeconds: number;
     }>>("/reports/form-times", params),
-  perfectStore: () =>
+  /** `top`: solo los N mejores y los N primeros críticos (score < 40). */
+  perfectStore: (params?: { top?: number }) =>
     api.get<{
       summary: { avgScore: number; perfect: number; good: number; needsWork: number; critical: number; total: number };
       byChannel: Array<{ channel: string; avgScore: number; count: number }>;
       pdvs: Array<{ pdvId: number; name: string; channel: string; zone: string; score: number; components: { coverage: number; frequency: number; gps: number; dataQuality: number }; visits30d: number; planned30d: number }>;
-    }>("/reports/perfect-store"),
+    }>("/reports/perfect-store", params),
   trending: (params?: { months?: number }) =>
     api.get<Array<{
       month: string; monthNum: number; year: number; visits: number; closed: number; coverage: number; pdvsVisited: number; gpsRate: number; avgDuration: number;
     }>>("/reports/trending", params),
-  smartAlerts: () =>
+  /** `top`: solo las N primeras alertas; los totales no cambian. */
+  smartAlerts: (params?: { top?: number }) =>
     api.get<{
       total: number; high: number; medium: number; low: number;
       alerts: Array<{ type: string; severity: string; title: string; detail: string; pdvId?: number; userId?: number; channel?: string }>;
-    }>("/reports/smart-alerts"),
+    }>("/reports/smart-alerts", params),
   productAnalytics: () =>
     api.get<{
       byProduct: Array<{

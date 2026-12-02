@@ -9,7 +9,7 @@ import {
   AlertTriangle, Store, Package,
 } from "lucide-react";
 import {
-  useUsers, usePdvs, useApiList, routesApi, visitsApi, incidentsApi, reportsApi, notificationsApi,
+  useUsers, useApiList, pdvsApi, routesApi, visitsApi, incidentsApi, reportsApi, notificationsApi,
 } from "@/lib/api";
 import type { Notification } from "@/lib/api/types";
 import { Bell } from "lucide-react";
@@ -25,7 +25,6 @@ interface ChannelRow { channelId: number; channel: string; total: number; visite
 export function AdminDashboard() {
   const navigate = useNavigate();
   const { data: users } = useUsers();
-  const { data: pdvs } = usePdvs();
   const { data: visits } = useApiList(() => visitsApi.list());
   const { data: incidents } = useApiList(() => incidentsApi.list());
 
@@ -54,12 +53,12 @@ export function AdminDashboard() {
       if (cancelled) return;
       await Promise.allSettled([
         reportsApi.channelCoverage().then(setChannels).catch(onErr),
-        reportsApi.perfectStore().then(setPerfectStore).catch(onErr),
+        reportsApi.perfectStore({ top: 5 }).then(setPerfectStore).catch(onErr),
         reportsApi.trending({ months: 3 }).then(setTrending).catch(onErr),
       ]);
       if (cancelled) return;
       await Promise.allSettled([
-        reportsApi.smartAlerts().then(setSmartAlerts).catch(onErr),
+        reportsApi.smartAlerts({ top: 12 }).then(setSmartAlerts).catch(onErr),
         reportsApi.gpsAlerts({ days: 7 }).then(setGpsAlerts).catch(onErr),
       ]);
     })();
@@ -75,6 +74,19 @@ export function AdminDashboard() {
 
   // Today's activity
   const todayStr = new Date().toISOString().split("T")[0];
+  // Nombres de los PDVs de la actividad reciente: solo esos 8, no los ~10.000
+  // PDVs (antes se bajaba el listado completo para esto y para un contador).
+  const recentPdvIds = [...new Set(visits.slice(0, 8).map((v) => v.PdvId))].sort((a, b) => a - b).join(",");
+  const [recentPdvs, setRecentPdvs] = useState<Record<string, { Name: string }>>({});
+  useEffect(() => {
+    if (!recentPdvIds) return;
+    let alive = true;
+    pdvsApi.offlineBundle(recentPdvIds.split(",").map(Number))
+      .then((b) => { if (alive) setRecentPdvs(b.pdvs); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [recentPdvIds]);
+
   const todayVisits = visits.filter((v) => v.OpenedAt.startsWith(todayStr));
   const todayClosed = todayVisits.filter((v) => v.Status === "CLOSED" || v.Status === "COMPLETED");
   const todayOpen = todayVisits.filter((v) => v.Status === "OPEN");
@@ -474,7 +486,7 @@ export function AdminDashboard() {
             <div className="space-y-1.5">
               {visits.slice(0, 8).map((v) => {
                 const user = users.find((u) => u.UserId === v.UserId);
-                const pdv = pdvs.find((p) => p.PdvId === v.PdvId);
+                const pdv = recentPdvs[v.PdvId];
                 const dur = v.ClosedAt ? Math.round((new Date(v.ClosedAt).getTime() - new Date(v.OpenedAt).getTime()) / 60000) : null;
                 const isOpen = v.Status === "OPEN";
                 return (
@@ -504,7 +516,7 @@ export function AdminDashboard() {
             <h3 className="font-bold text-foreground mb-3">Resumen del Sistema</h3>
             <div className="space-y-2.5">
               {[
-                { label: "Total PDVs activos", value: pdvs.filter((p) => p.IsActive).length, icon: Store },
+                { label: "Total PDVs activos", value: summary?.totalPdvs ?? 0, icon: Store },
                 { label: "Trade Reps activos", value: activeUsers.filter((u) => u.UserId > 2).length, icon: Users },
                 { label: "Visitas este mes", value: summary?.totalVisits ?? 0, icon: MapPin },
                 { label: "Cumplimiento general", value: `${summary?.coverage ?? 0}%`, icon: Target },
@@ -621,7 +633,7 @@ export function AdminDashboard() {
                     <span className="font-bold text-red-600">{p.score}</span>
                   </div>
                 ))}
-                {perfectStore.pdvs.filter((p) => p.score < 40).length === 0 && (
+                {perfectStore.summary.critical === 0 && (
                   <p className="text-xs text-green-600 py-2">Sin PDVs críticos</p>
                 )}
               </div>
