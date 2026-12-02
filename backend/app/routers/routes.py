@@ -22,8 +22,9 @@ from sqlalchemy.exc import IntegrityError
 from ..services.route_lending import clear_lent, lent_day_owners, return_future_lent_days, set_lent_on_assign
 from ..models.audit import AuditEvent as AuditEventModel
 from ..models.channel import Channel as ChannelModel
+from ..config import settings
 from ..utils.pagination import Page, PageParams, make_page, paginate
-from ..utils.ttl_cache import TTLCache
+from ..utils.shared_cache import SharedTTLCache
 from ..schemas.form import Form as FormSchema
 from ..schemas.route import (
     Route,
@@ -472,7 +473,11 @@ def today_overview(
 # poco. Key por usuario (respeta la jerarquía). Los endpoints que escriben
 # Route/RoutePdv llaman a _MAP_CACHE.clear() para que la edición se vea al
 # volver al mapa, no 5 minutos después.
-_MAP_CACHE = TTLCache(ttl_seconds=300.0)
+#
+# Compartido entre los workers de gunicorn: con un caché por worker el mapa
+# (~2 s de armado, 2 MB) se recalculaba hasta 4 veces cada 5 min y un `clear()`
+# solo lo veía el worker que editó. Los que ven todo (admin) comparten entrada.
+_MAP_CACHE = SharedTTLCache("mapa-rutas", ttl_seconds=300.0, namespace=settings.resolved_database_url)
 
 # Columnas del PDV que necesita el mapa (id, nombre, dirección, coordenadas y
 # canal): traer la fila entera del ORM (34 columnas con JSONs) multiplicaba
@@ -507,9 +512,12 @@ def routes_map_overview(
     current_user = Depends(get_current_user),
 ):
     """All routes with their PDV coordinates for map visualization (filtrado por jerarquía)."""
+    # Sin vencidos (`stale_seconds=0`): el armado corre en este pedido, con su sesión.
+    scope = "all" if visible_user_ids(db, current_user) is None else current_user.UserId
     return _MAP_CACHE.get_or_build(
-        ("map_overview", current_user.UserId),
+        ("map_overview", scope),
         lambda: _build_map_overview(db, current_user),
+        lock_timeout=15.0,
     )
 
 

@@ -115,6 +115,8 @@ def _clear_response_caches():
     from app.routers import intelligence as _intelligence
     _reports._REPORTS_CACHE.clear()
     _reports._REPORTS_SHARED.clear()
+    from app.routers import routes as _routes
+    _routes._MAP_CACHE.clear()
     _kpi._TMR_CACHE.clear()
     _kpi._TMR_SHARED.clear()
     _kpi._TMR_TEAM_SHARED.clear()

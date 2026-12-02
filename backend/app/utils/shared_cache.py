@@ -315,13 +315,9 @@ class SharedTTLCache:
     def clear(self) -> None:
         self._memory.clear()
         self._seen_mtime.clear()
-        try:
-            for name in os.listdir(self._dir):
-                if name not in (".lock", _CLEARED):
-                    os.remove(os.path.join(self._dir, name))
-        except OSError:
-            pass
-        # Marca para los otros workers (ver `_generation`).
+        # Primero la marca para los otros workers (ver `_generation`), después
+        # los archivos: un cálculo que termina en el medio ve la marca nueva y
+        # no guarda un valor de antes del cambio.
         if self._disk_ready():
             try:
                 marker = os.path.join(self._dir, _CLEARED)
@@ -333,3 +329,16 @@ class SharedTTLCache:
                 self._seen_generation = self._generation()
             except OSError:
                 self._disable_disk("no se pudo marcar la invalidación")
+        try:
+            names = os.listdir(self._dir)
+        except OSError:
+            return
+        for name in names:
+            # Los `.tmp` son de un `set()` en curso de otro worker: borrárselos
+            # le hace fallar el rename y lo deja sin disco.
+            if name in (".lock", _CLEARED) or name.endswith(".tmp"):
+                continue
+            try:
+                os.remove(os.path.join(self._dir, name))
+            except OSError:  # otro worker lo borró o lo reemplazó: seguir con el resto
+                pass

@@ -421,3 +421,9 @@ Causa: `_REPORTS_CACHE` es TTLCache 10 min por worker (4 workers) y hay ~5 entra
 - [x] SharedTTLCache: `clear()` ahora invalida también la memoria de los otros workers (marca `.cleared`) y un cálculo en curso durante un clear no se guarda
 - [ ] Decisión Davor: ¿10 min de atraso en "Mis objetivos" ok o bajar a 2–3 min?
 - [ ] Siguientes: Vista gerencial en frío, Tablero TMR rutas/pdvs (medir), Mapa de rutas
+
+### 9. Mapa de rutas (2026-12-02)
+- [x] `/routes/map-overview`: 2,2 MB → 339 KB con gzip (ya en prod); caché compartido entre workers, entrada única para admin, `clear()` llega a todos los workers
+- [x] SharedTTLCache.clear(): marca antes de borrar, no borra `.tmp` ajenos, borra archivo por archivo
+- Vista gerencial: ya resuelta por el commit del 30-nov (0 lentas de 14 el 2-dic); no se tocó
+- [ ] Medir con uso real: Dashboard, Reportes, Tablero TMR, Mapa
