@@ -187,24 +187,63 @@ def test_segunda_llamada_dentro_del_ttl_no_recomputa(client, db, monkeypatch):
     assert second.json() == first.json()
 
 
-def test_ttl_vencido_recomputa(client, db, monkeypatch):
+def test_vencido_se_sirve_del_compartido_y_recalcula_atras(client, db, monkeypatch):
+    """Vencido el caché del worker (90 s), la fila sale del compartido sin
+    recalcular; vencido el compartido, se devuelve igual y se recalcula atrás;
+    pasado también el margen de vencido, se recalcula en el pedido."""
+    from app.routers import kpi as K
     user, _ = _user_with_role(db, "vendedor")
     _cobertura_setup(db, user, TODAY.year, TODAY.month)
 
     calls = []
     _spy_compute_kpis(monkeypatch, calls)
-
-    first = client.get("/kpi/variable", params={"year": TODAY.year, "month": TODAY.month, "user_id": user.UserId})
+    params = {"year": TODAY.year, "month": TODAY.month, "user_id": user.UserId}
+    first = client.get("/kpi/variable", params=params)
     assert first.status_code == 200, first.text
     assert len(calls) == 1
+    key = (user.UserId, TODAY.year, TODAY.month)
+    written_at, _row = K._KPI_ROWS_SHARED._memory[key]
 
-    # TTL inyectable/parcheable (constante módulo-level): forzamos su vencimiento
-    # sin sleep real.
     monkeypatch.setattr("app.routers.kpi._KPI_CACHE_TTL_SECONDS", -1.0)
+    assert client.get("/kpi/variable", params=params).json() == first.json()
+    assert len(calls) == 1  # lo tenía el compartido
 
-    second = client.get("/kpi/variable", params={"year": TODAY.year, "month": TODAY.month, "user_id": user.UserId})
-    assert second.status_code == 200, second.text
-    assert len(calls) == 2  # venció el TTL: recomputó
+    refreshed = []
+    monkeypatch.setattr(K._KPI_ROWS_SHARED, "_refresh_in_background", lambda k, build, timeout: refreshed.append(k))
+    monkeypatch.setattr(K._KPI_ROWS_SHARED, "_clock", lambda: written_at + K._KPI_ROWS_SHARED.ttl_seconds + 60)
+    assert client.get("/kpi/variable", params=params).json() == first.json()
+    assert refreshed == [key] and len(calls) == 1
+
+    monkeypatch.setattr(K._KPI_ROWS_SHARED, "_clock",
+                        lambda: written_at + K._KPI_ROWS_SHARED.ttl_seconds + K._KPI_ROWS_SHARED.stale_seconds + 60)
+    assert client.get("/kpi/variable", params=params).status_code == 200
+    assert len(calls) == 2
+
+
+def test_fila_recalculada_atras_es_igual_a_la_del_pedido(client, db):
+    """El recálculo con sesión propia arma la misma fila que el endpoint."""
+    from app.routers import kpi as K
+    user, _ = _user_with_role(db, "vendedor")
+    _cobertura_setup(db, user, TODAY.year, TODAY.month)
+    live = client.get("/kpi/variable", params={"year": TODAY.year, "month": TODAY.month, "user_id": user.UserId}).json()[0]
+    assert K._own_session_kpi_row(user.UserId, TODAY.year, TODAY.month)() == live
+
+
+def test_prewarm_kpi_variable_deja_armado_el_mes_en_curso(client, db, monkeypatch):
+    from app.routers import kpi as K
+    user, _ = _user_with_role(db, "vendedor")
+    _cobertura_setup(db, user, TODAY.year, TODAY.month)
+    now = K.datetime.now(K.BUSINESS_TZ)
+    K.prewarm_kpi_variable()
+    armadas = [k for k in K._KPI_ROWS_SHARED._memory if k[1:] == (now.year, now.month)]
+    assert armadas
+
+    calls = []
+    _spy_compute_kpis(monkeypatch, calls)
+    resp = client.get("/kpi/variable", params={"year": now.year, "month": now.month})
+    assert resp.status_code == 200
+    assert {r["userId"] for r in resp.json()} <= {k[0] for k in armadas}
+    assert calls == []  # el admin encuentra todo armado
 
 
 def test_post_config_invalida_cache(client, db, monkeypatch):

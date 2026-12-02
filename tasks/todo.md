@@ -414,3 +414,10 @@ Causa: `_REPORTS_CACHE` es TTLCache 10 min por worker (4 workers) y hay ~5 entra
 ### 7. Inteligencia: `/kpi/tmr/team` (2026-12-02)
 - [x] Dos pedidos simultáneos calculaban dos veces (~10 s c/u). Caché compartido `_TMR_TEAM_SHARED` (TTL 10 min, vencido hasta 1 h con recálculo atrás) + prewarm scope admin mes actual
 - Limitaciones conocidas (revisión): invalidación solo efectiva en el worker que la corre (ya pasaba); lock único por caché; prewarm asume admin de un solo rol
+
+### 8. `/kpi/variable` (Tablero TMR resumen, Mis objetivos) + pdv-analytics (2026-12-02)
+- [x] pdv-analytics: solo columnas (36 s → 6 s desde local, resultado idéntico en prod)
+- [x] `/kpi/variable`: filas del mes en curso en caché compartido (10 min, vencido hasta 1 h con recálculo atrás) + prewarm; meses pasados como antes (nunca snapshot en caché). Motor sin tocar.
+- [x] SharedTTLCache: `clear()` ahora invalida también la memoria de los otros workers (marca `.cleared`) y un cálculo en curso durante un clear no se guarda
+- [ ] Decisión Davor: ¿10 min de atraso en "Mis objetivos" ok o bajar a 2–3 min?
+- [ ] Siguientes: Vista gerencial en frío, Tablero TMR rutas/pdvs (medir), Mapa de rutas

@@ -57,6 +57,7 @@ from ..models import (
 )
 from ..models.route import route_is_live
 from ..services import tmr_dashboard as tmr
+from ..services.kpi_engine import __file__ as kpi_engine_file
 from ..utils.shared_cache import SharedTTLCache
 from ..services.kpi_engine import (
     BUSINESS_TZ,
@@ -203,6 +204,7 @@ def _invalidate_kpi_cache() -> None:
     _TMR_CACHE.clear()
     _TMR_SHARED.clear()
     _TMR_TEAM_SHARED.clear()
+    _KPI_ROWS_SHARED.clear()
 
 
 # Cache TTL de las respuestas del Tablero TMR (`/kpi/tmr/*`). Mismo esquema
@@ -366,44 +368,118 @@ def get_kpi_variable(
         for m in (db.query(UserModel).filter(UserModel.UserId.in_(manager_ids)).all() if manager_ids else [])
     }
 
+    # El caché compartido es solo para el mes en curso (siempre en vivo). Un mes
+    # pasado puede pasar a tener snapshot, y esas filas no se guardan nunca: un
+    # cierre o re-cierre se tiene que ver al instante.
+    now = datetime.now(BUSINESS_TZ)
+    shared = (year, month) == (now.year, now.month)
+
     result = []
     for uid in target_ids:
         row = _get_cached_kpi_row(uid, year, month)
+        if row is None and shared:
+            # Guardado por otro worker o por el precalentado; si venció se
+            # devuelve igual y se recalcula atrás.
+            row = _KPI_ROWS_SHARED.get_or_refresh(
+                (uid, year, month), _own_session_kpi_row(uid, year, month), lock_timeout=60.0,
+            )
         if row is None:
-            r = compute_kpis(db, uid, year, month)
             u = users.get(uid)
             manager = managers.get(u.ManagerUserId) if u and u.ManagerUserId is not None else None
-            row = {
-                "userId": uid,
-                "name": u.DisplayName if u else None,
-                "managerUserId": u.ManagerUserId if u else None,
-                "managerName": manager.DisplayName if manager else None,
-                "partial": r.partial,
-                "day": r.day,
-                "kpis": [
-                    {
-                        "key": k.key,
-                        "name": k.name,
-                        "actual": k.actual,
-                        "target": k.target,
-                        "weight": k.weight,
-                        "achieved": k.achieved,
-                        "numerator": k.numerator,
-                        "denominator": k.denominator,
-                        "scopeApplied": k.scope_applied,
-                    }
-                    for k in r.kpis
-                ],
-                "variableTotal": r.variable_total,
-                "configWarning": r.config_warning,
-            }
-            # `r.partial` es True solo en el mes en curso (siempre en vivo). En un
-            # mes pasado sin snapshot todavía (recién terminó, cierre automático no
-            # corrió aún) también se calculó en vivo y conviene cachearlo igual.
-            if r.partial or not _kpi_has_snapshot(db, uid, year, month):
+            row, live = _compute_kpi_row(db, uid, year, month, u, manager)
+            if live:
                 _store_kpi_row(uid, year, month, row)
+                if shared:
+                    _KPI_ROWS_SHARED.set((uid, year, month), row)
         result.append(row)
     return result
+
+
+def _compute_kpi_row(db: Session, uid: int, year: int, month: int, u, manager) -> tuple[dict, bool]:
+    """La fila de `/kpi/variable` de un usuario y si se calculó EN VIVO (solo
+    esas se guardan en caché: un mes cerrado con snapshot es lectura barata)."""
+    r = compute_kpis(db, uid, year, month)
+    row = {
+        "userId": uid,
+        "name": u.DisplayName if u else None,
+        "managerUserId": u.ManagerUserId if u else None,
+        "managerName": manager.DisplayName if manager else None,
+        "partial": r.partial,
+        "day": r.day,
+        "kpis": [
+            {
+                "key": k.key,
+                "name": k.name,
+                "actual": k.actual,
+                "target": k.target,
+                "weight": k.weight,
+                "achieved": k.achieved,
+                "numerator": k.numerator,
+                "denominator": k.denominator,
+                "scopeApplied": k.scope_applied,
+            }
+            for k in r.kpis
+        ],
+        "variableTotal": r.variable_total,
+        "configWarning": r.config_warning,
+    }
+    # `r.partial` es True solo en el mes en curso (siempre en vivo). En un mes
+    # pasado sin snapshot todavía (recién terminó, cierre automático no corrió
+    # aún) también se calculó en vivo y conviene cachearlo igual.
+    return row, bool(r.partial or not _kpi_has_snapshot(db, uid, year, month))
+
+
+# Filas de `/kpi/variable` compartidas entre los 4 workers. El motor hace ~21
+# consultas por vendedor y el caché por worker de 90 s casi nunca acertaba: el
+# admin pagaba los ~24 vendedores (p50 2,9 s, p90 11 s) y cada vendedor su fila
+# en "Mis objetivos". Acá la fila vale 10 min; vencida se sirve hasta 1 h más
+# mientras se recalcula atrás, y `prewarm_kpi_variable` deja armado el mes en
+# curso en horario laboral. `_invalidate_kpi_cache` lo vacía (metas, cierre).
+_KPI_ROWS_SHARED = SharedTTLCache(
+    "kpi-variable",
+    ttl_seconds=600.0,
+    stale_seconds=3600.0,
+    max_entries=2000,
+    namespace=f"{settings.resolved_database_url}|{_file_version(kpi_engine_file)}",
+)
+
+
+def _own_session_kpi_row(uid: int, year: int, month: int):
+    """Cálculo con sesión propia: corre en un thread de recálculo o en el
+    precalentado, sin request."""
+    def build() -> dict:
+        db = database.SessionLocal()
+        try:
+            u = db.get(UserModel, uid)
+            manager = db.get(UserModel, u.ManagerUserId) if u and u.ManagerUserId is not None else None
+            return _compute_kpi_row(db, uid, year, month, u, manager)[0]
+        finally:
+            db.close()
+    return build
+
+
+def prewarm_kpi_variable() -> None:
+    """Deja armadas las filas del mes en curso de todos los vendedores con
+    ruta. Lo vigente no se recalcula; si otro worker está calculando, se saltea."""
+    now = datetime.now(BUSINESS_TZ)
+    db = database.SessionLocal()
+    try:
+        rows = (
+            db.query(RouteModel.AssignedUserId)
+            .filter(RouteModel.IsFocus == True, route_is_live(), RouteModel.AssignedUserId.isnot(None))  # noqa: E712
+            .distinct()
+            .all()
+        )
+        ids = sorted({r[0] for r in rows} | _lent_holders(db, now.year, now.month))
+    finally:
+        db.close()
+    for uid in ids:
+        key = (uid, now.year, now.month)
+        if _KPI_ROWS_SHARED.get(key) is None:
+            try:
+                _KPI_ROWS_SHARED.build_if_idle(key, _own_session_kpi_row(uid, now.year, now.month), lock_timeout=30.0)
+            except Exception:  # un vendedor que falla no frena al resto
+                logger.exception("prewarm /kpi/variable: falló el usuario %s", uid)
 
 
 # ---------------------------------------------------------------------------

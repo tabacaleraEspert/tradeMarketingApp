@@ -118,6 +118,8 @@ def _clear_response_caches():
     _kpi._TMR_CACHE.clear()
     _kpi._TMR_SHARED.clear()
     _kpi._TMR_TEAM_SHARED.clear()
+    _kpi._KPI_ROWS_SHARED.clear()
+    _kpi._KPI_VARIABLE_CACHE.clear()
     _intelligence._INTEL_CACHE.clear()
     _intelligence._GERENCIAL_CACHE.clear()
     _intelligence._INTEL_SHARED.clear()

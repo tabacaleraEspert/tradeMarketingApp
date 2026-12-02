@@ -576,6 +576,13 @@ def _prewarm_intelligence_on_startup() -> None:
                     kpi.prewarm_tmr_team()
             except Exception:
                 log.exception("No se pudo precalentar el equipo de Inteligencia")
+            # Filas de /kpi/variable del mes en curso (Tablero TMR, Mis objetivos).
+            try:
+                if 7 <= datetime.now(BUSINESS_TZ).hour < 21:
+                    from .routers import kpi
+                    kpi.prewarm_kpi_variable()
+            except Exception:
+                log.exception("No se pudieron precalentar los KPIs del mes")
             time.sleep(_GERENCIAL_PREWARM_EVERY_SECONDS)
 
     threading.Thread(target=run, daemon=True, name="intel-prewarm").start()

@@ -266,3 +266,39 @@ def test_vencido_en_memoria_no_relee_el_archivo_si_no_cambio(monkeypatch):
     assert cache._load(("k",))[1] == "viejo" and cache._load(("k",))[1] == "viejo"
     assert loads == []
     cache.clear()
+
+
+def test_clear_de_un_worker_invalida_la_memoria_de_los_otros(tmp_path, monkeypatch):
+    """Dos instancias con el mismo nombre/namespace = dos workers. Antes, el
+    que no llamó a `clear()` seguía sirviendo su copia en memoria hasta el TTL."""
+    import tempfile
+    from app.utils.shared_cache import SharedTTLCache
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    a = SharedTTLCache("gen", ttl_seconds=600, namespace="t", stale_seconds=3600)
+    b = SharedTTLCache("gen", ttl_seconds=600, namespace="t", stale_seconds=3600)
+    a.set(("k",), "viejo")
+    assert b.get(("k",)) == "viejo"  # b lo carga en memoria
+    a.clear()
+    assert b.get(("k",)) is None and b.peek(("k",)) is None
+    assert a.get(("k",)) is None
+    b.set(("k",), "nuevo")
+    assert a.get(("k",)) == "nuevo"
+    a.clear(); a.clear()  # dos seguidos también se notan
+    assert b.get(("k",)) is None
+
+
+def test_build_en_curso_durante_un_clear_no_se_guarda(tmp_path, monkeypatch):
+    import tempfile
+    from app.utils.shared_cache import SharedTTLCache
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    a = SharedTTLCache("gen2", ttl_seconds=600, namespace="t")
+    b = SharedTTLCache("gen2", ttl_seconds=600, namespace="t")
+
+    def build():
+        b.clear()  # otro worker invalida mientras se calcula
+        return "de antes del cambio"
+
+    assert a.get_or_build(("k",), build) == "de antes del cambio"
+    assert a.get(("k",)) is None and b.get(("k",)) is None
+    assert a.get_or_build(("k",), lambda: "nuevo") == "nuevo"
+    assert b.get(("k",)) == "nuevo"

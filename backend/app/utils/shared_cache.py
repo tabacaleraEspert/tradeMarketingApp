@@ -30,6 +30,8 @@ except ImportError:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
+_CLEARED = ".cleared"  # su mtime cambia en cada `clear()`
+
 
 class SharedTTLCache:
     def __init__(self, name: str, ttl_seconds: float, namespace: str = "", max_entries: int = 200,
@@ -52,6 +54,23 @@ class SharedTTLCache:
         self._memory: dict[tuple, tuple[float, Any]] = {}
         self._thread_lock = threading.Lock()
         self._disk_off = False  # el disco falló una vez: se sigue solo en memoria
+        self._seen_generation = 0
+
+    def _generation(self) -> int:
+        """Cambia cada vez que CUALQUIER worker llama a `clear()`: es la marca
+        con la que los demás se enteran de que lo que tienen en memoria ya no
+        vale (sin esto seguían sirviéndolo hasta el TTL)."""
+        try:
+            return os.stat(os.path.join(self._dir, _CLEARED)).st_mtime_ns
+        except OSError:
+            return 0
+
+    def _sync_generation(self) -> None:
+        generation = self._generation()
+        if generation != self._seen_generation:
+            self._seen_generation = generation
+            self._memory.clear()
+            self._seen_mtime.clear()
 
     def _clock(self) -> float:
         """Reloj de pared (no monotónico): tiene que valer entre procesos."""
@@ -111,6 +130,8 @@ class SharedTTLCache:
     def _load(self, key: tuple) -> Optional[tuple[float, Any]]:
         """`(escrito_en, valor)` vigente o vencido-conservado, o None. Si lo que
         hay en memoria venció, mira el disco: otro worker pudo haberlo renovado."""
+        if not self._disk_off:
+            self._sync_generation()
         entry = self._memory.get(key)
         if entry is not None:
             if self._fresh(entry[0]):
@@ -166,8 +187,12 @@ class SharedTTLCache:
             if value is None:
                 if require_lock and not acquired:
                     return None
+                generation = self._generation()
                 value = build()
-                self.set(key, value)
+                # Si alguien invalidó mientras se calculaba, este valor puede
+                # ser de antes del cambio: se devuelve pero no se guarda.
+                if self._generation() == generation:
+                    self.set(key, value)
             return value
 
     def build_if_idle(self, key: tuple, build, *, lock_timeout: float = 120.0):
@@ -225,7 +250,7 @@ class SharedTTLCache:
         for name in os.listdir(self._dir):
             path = os.path.join(self._dir, name)
             try:
-                if name != ".lock" and now - os.path.getmtime(path) > self.ttl_seconds + self.stale_seconds:
+                if name not in (".lock", _CLEARED) and now - os.path.getmtime(path) > self.ttl_seconds + self.stale_seconds:
                     os.remove(path)
             except OSError:
                 pass
@@ -292,7 +317,19 @@ class SharedTTLCache:
         self._seen_mtime.clear()
         try:
             for name in os.listdir(self._dir):
-                if name != ".lock":
+                if name not in (".lock", _CLEARED):
                     os.remove(os.path.join(self._dir, name))
         except OSError:
             pass
+        # Marca para los otros workers (ver `_generation`).
+        if self._disk_ready():
+            try:
+                marker = os.path.join(self._dir, _CLEARED)
+                previous = self._generation()
+                with open(marker, "wb") as fh:
+                    fh.write(os.urandom(8))
+                if self._generation() == previous:  # reloj del FS sin resolución suficiente
+                    os.utime(marker, ns=(previous + 1, previous + 1))
+                self._seen_generation = self._generation()
+            except OSError:
+                self._disable_disk("no se pudo marcar la invalidación")
