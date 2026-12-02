@@ -393,3 +393,35 @@ def test_tmr_cache_invalidado_por_invalidate(client, db, monkeypatch):
     _invalidate_kpi_cache()
     assert client.get("/kpi/tmr/team", params={"year": TODAY.year, "month": TODAY.month}).status_code == 200
     assert len(calls) == 2
+
+
+def test_vendedor_no_lee_su_fila_del_compartido(db, monkeypatch):
+    """"Mis objetivos": el vendedor recalcula su fila pasado el caché de 90 s
+    aunque el compartido (10 min) la tenga; el admin sí la toma del compartido."""
+    from datetime import datetime
+    from fastapi.testclient import TestClient
+    from app.auth import get_current_user
+    from app.main import app
+    from app.routers import kpi as K
+    user, _ = _user_with_role(db, "vendedor")
+    now = datetime.now(K.BUSINESS_TZ)
+    _cobertura_setup(db, user, now.year, now.month)
+    calls = []
+    _spy_compute_kpis(monkeypatch, calls)
+    params = {"year": now.year, "month": now.month, "user_id": user.UserId}
+
+    previous = app.dependency_overrides.get(get_current_user)
+    app.dependency_overrides[get_current_user] = lambda: user
+    try:
+        c = TestClient(app)
+        assert c.get("/kpi/variable", params=params).status_code == 200
+        assert len(calls) == 1
+        assert K._KPI_ROWS_SHARED.get((user.UserId, now.year, now.month)) is not None
+        monkeypatch.setattr("app.routers.kpi._KPI_CACHE_TTL_SECONDS", -1.0)
+        assert c.get("/kpi/variable", params=params).status_code == 200
+        assert len(calls) == 2  # recalculó: no usó el compartido
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(get_current_user, None)
+        else:
+            app.dependency_overrides[get_current_user] = previous

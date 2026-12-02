@@ -373,11 +373,16 @@ def get_kpi_variable(
     # cierre o re-cierre se tiene que ver al instante.
     now = datetime.now(BUSINESS_TZ)
     shared = (year, month) == (now.year, now.month)
+    # El vendedor mirando SU fila ("Mis objetivos") no lee del compartido: es un
+    # solo cálculo (~21 consultas) y tiene que ver la visita que acaba de cerrar
+    # con el atraso de siempre (90 s), no 10 min. Lo que calcula sí se guarda,
+    # así el tablero del admin lo encuentra más fresco.
+    own_row_only = target_ids == [current_user.UserId]
 
     result = []
     for uid in target_ids:
         row = _get_cached_kpi_row(uid, year, month)
-        if row is None and shared:
+        if row is None and shared and not own_row_only:
             # Guardado por otro worker o por el precalentado; si venció se
             # devuelve igual y se recalcula atrás.
             row = _KPI_ROWS_SHARED.get_or_refresh(
