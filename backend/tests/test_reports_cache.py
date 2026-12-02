@@ -1,34 +1,144 @@
-"""Cache TTL de los reportes del panel admin (`_REPORTS_CACHE` en reports.py):
-segunda llamada con la misma key no recalcula; params distintos sí."""
+"""Cache de los reportes del panel admin (reports.py).
+
+Admin → `_REPORTS_SHARED` (compartido entre workers, sirve vencido mientras
+recalcula). Managers → `_REPORTS_CACHE` (TTL en memoria, por usuario)."""
+from datetime import datetime, timezone
+
+from app.auth import create_access_token
+from app.models import User as UserModel, Role as RoleModel, UserRole as UserRoleModel
+
+
+def _spy(monkeypatch, cache):
+    calls = []
+    original = cache.get_or_build
+
+    def spy(key, build, **kw):
+        def counted():
+            calls.append(key)
+            return build()
+        return original(key, counted, **kw)
+
+    monkeypatch.setattr(cache, "get_or_build", spy)
+    return calls
 
 
 def test_summary_segunda_llamada_cacheada(client, monkeypatch):
-    calls = []
     from app.routers import reports as r
-    original = r._REPORTS_CACHE.get_or_build
-
-    def _spy(key, build):
-        def counted():
-            calls.append(key[0])
-            return build()
-        return original(key, counted)
-
-    monkeypatch.setattr(r._REPORTS_CACHE, "get_or_build", _spy)
+    calls = _spy(monkeypatch, r._REPORTS_SHARED)
 
     assert client.get("/reports/summary", params={"year": 2026, "month": 7}).status_code == 200
     assert client.get("/reports/summary", params={"year": 2026, "month": 7}).status_code == 200
-    assert calls.count("report_summary") == 1  # segunda fue cache-hit
+    assert len(calls) == 1  # segunda fue cache-hit
 
     assert client.get("/reports/summary", params={"year": 2026, "month": 6}).status_code == 200
-    assert calls.count("report_summary") == 2  # otro mes = otra key
+    assert len(calls) == 2  # otro mes = otra key
+
+
+def test_sin_params_comparte_entrada_con_mes_actual(client, monkeypatch):
+    from app.routers import reports as r
+    calls = _spy(monkeypatch, r._REPORTS_SHARED)
+    now = datetime.now(timezone.utc)
+
+    first = client.get("/reports/summary")
+    second = client.get("/reports/summary", params={"year": now.year, "month": now.month})
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json()
+    assert calls == [("report_summary", now.year, now.month)]
 
 
 def test_perfect_store_cacheado(client):
     from app.routers import reports as r
-    r._REPORTS_CACHE.clear()
     first = client.get("/reports/perfect-store")
     assert first.status_code == 200
-    assert len(r._REPORTS_CACHE._data) == 1
+    assert r._REPORTS_SHARED.get(("perfect_store_scores",)) is not None
+    assert len(r._REPORTS_CACHE._data) == 0  # admin no usa el cache por usuario
     second = client.get("/reports/perfect-store")
     assert second.status_code == 200
     assert second.json() == first.json()
+
+
+def test_admin_vencido_se_sirve_y_recalcula_atras(client, monkeypatch):
+    """Pasado el TTL, el admin recibe YA el valor guardado (no espera el
+    cálculo) y el recálculo queda lanzado en segundo plano."""
+    from app.routers import reports as r
+    assert client.get("/reports/smart-alerts").status_code == 200
+    key = ("smart_alerts",)
+    written_at, value = r._REPORTS_SHARED._memory[key]
+
+    refreshed = []
+    monkeypatch.setattr(r._REPORTS_SHARED, "_refresh_in_background",
+                        lambda k, build, timeout: refreshed.append(k))
+    monkeypatch.setattr(r._REPORTS_SHARED, "_clock",
+                        lambda: written_at + r._REPORTS_SHARED.ttl_seconds + 60)
+
+    resp = client.get("/reports/smart-alerts")
+    assert resp.status_code == 200
+    assert resp.json() == value
+    assert refreshed == [key]
+
+
+def test_prewarm_deja_armado_lo_que_abre_el_dashboard(client, monkeypatch):
+    from app.routers import reports as r
+    r.prewarm_admin_reports()
+    now = datetime.now(timezone.utc)
+    for key in (
+        ("report_summary", now.year, now.month),
+        ("vendor_ranking", now.year, now.month),
+        ("channel_coverage", now.year, now.month),
+        ("perfect_store_scores",),
+        ("trending_report", 3),
+        ("trending_report", 6),
+        ("smart_alerts",),
+        ("report_gps_alerts", 7, None),
+    ):
+        assert r._REPORTS_SHARED.get(key) is not None, key
+
+    # Las llamadas reales del Dashboard caen en esas mismas entradas.
+    calls = _spy(monkeypatch, r._REPORTS_SHARED)
+    for path, params in (
+        ("/reports/summary", {}), ("/reports/vendor-ranking", {}), ("/reports/channel-coverage", {}),
+        ("/reports/perfect-store", {}), ("/reports/trending", {"months": 3}),
+        ("/reports/smart-alerts", {}), ("/reports/gps-alerts", {"days": 7}),
+    ):
+        assert client.get(path, params=params).status_code == 200
+    assert calls == []
+
+
+def test_manager_usa_cache_por_usuario(client, _db_session):
+    from app.routers import reports as r
+    db = _db_session
+    role = db.query(RoleModel).filter(RoleModel.Name == "territory_manager").first()
+    if not role:
+        role = RoleModel(Name="territory_manager")
+        db.add(role)
+        db.flush()
+    user = UserModel(Email=f"tm_{datetime.now(timezone.utc).timestamp()}@cache.test",
+                     DisplayName="TM cache", PasswordHash="x", IsActive=True)
+    db.add(user)
+    db.flush()
+    db.add(UserRoleModel(UserId=user.UserId, RoleId=role.RoleId))
+    db.commit()
+
+    token = create_access_token(subject=user.UserId, role="territory_manager")
+    resp = client.get("/reports/summary", headers={"Authorization": f"Bearer {token}"})
+    assert resp.status_code == 200
+    assert any(k[:2] == ("report_summary", user.UserId) for k in r._REPORTS_CACHE._data)
+    assert r._REPORTS_SHARED.peek(("report_summary",) + tuple(
+        [datetime.now(timezone.utc).year, datetime.now(timezone.utc).month])) is None
+
+
+def test_recalculo_no_guarda_si_el_usuario_ya_no_es_admin(client, _db_session):
+    """El recálculo en segundo plano no escribe bajo la entrada compartida de
+    admins un reporte armado para alguien que no es admin."""
+    import pytest
+    from app.routers import reports as r
+    db = _db_session
+    user = UserModel(Email=f"ex_{datetime.now(timezone.utc).timestamp()}@cache.test",
+                     DisplayName="Ex admin", PasswordHash="x", IsActive=True)
+    db.add(user)
+    db.commit()
+    build = r._ADMIN_BUILDERS["smart_alerts"](user.UserId, {})
+    with pytest.raises(RuntimeError):
+        build()
+    with pytest.raises(RuntimeError):
+        r._ADMIN_BUILDERS["smart_alerts"](10_000_000, {})()

@@ -365,3 +365,21 @@ Grilla en `/admin/routes` (pestaña por defecto): filas = TM rep, columnas = dí
 - Ensayo en SQLite forma-prod: 2 actividades clonadas, 425 PDVs movidos, 442 ya en canal 22; rollback deja los PDVs idénticos y los clones inactivos. SIN commit, SIN prod.
 - [ ] Con el índice puesto, una carrera que el código no ataje pasa de "duplicado silencioso" a IntegrityError (500): que `routes.py` lo traduzca a 409 (dueño: tablero de rutas)
 - [ ] Si el dry-run de prod lista duplicados de RouteDay: resolverlos a mano y volver a correr el DDL
+
+## Tiempos de carga admin — del peor al mejor (2026-12-02)
+
+Medición prod 7d (AppTraces `request |`): Dashboard/Reportes p50 ~3,5 s, p95 ~86 s. Orden: 1) Dashboard+Reportes 2) Tablero TMR 3) Vista gerencial 4) `/users` `/roles` `/mandatory-activities` (piso 0,7 s de 5 pantallas) 5) resto.
+
+### 1. Dashboard + Reportes (`/reports/*`)
+Causa: `_REPORTS_CACHE` es TTLCache 10 min por worker (4 workers) y hay ~5 entradas/día → casi todo pedido es cache-miss; el miss dispara 7 reportes a la vez contra S0 (10 DTU). Ninguna sentencia SQL pasa 3 s: el tiempo se va en traer/hidratar visitas completas y en competir entre sí.
+- [x] `cached_report`: scope admin → `SharedTTLCache` (compartido entre workers, sirve vencido y recalcula atrás, sesión propia); managers siguen en TTLCache por usuario
+- [x] Precalentado en `main.py` (mismo thread `intel-prewarm`, horario laboral): los 7 reportes con params default, en serie
+- [x] Abaratar el armado: `summary`, `vendor-ranking`, `trending`, `perfect-store` traen columnas (no objetos Visit) y cuentan GPS/fotos con JOIN en vez de `IN (miles de ids)`
+- [x] Tests: cache compartido/stale en `test_reports_cache.py`; resultados idénticos antes/después
+- [ ] Deploy + medir p50/p95 a las 24 h
+
+### Review 2026-12-02
+- `reports.py`: admin → `_REPORTS_SHARED` (vigente 30 min, vencido 90 min más, recálculo atrás con sesión propia y guarda de admin); year/month se resuelven antes de la key; `prewarm_admin_reports` (8 entradas, en serie, cada ~40 min en horario laboral); filas livianas + JOIN en summary, vendor-ranking, perfect-store, trending, smart-alerts.
+- Equivalencia: salida byte-idéntica antes/después en SQLite sintético (6.000 visitas, admin y manager, 22 llamadas). 952 pytest OK. Revisión independiente: nada bloqueante; aplicado guarda de admin + try por reporte + TTL 30 min.
+- Riesgo conocido: en frío (post-deploy) los 7 reportes del admin se arman en serie bajo un lock; el último espera la suma. Lo cubre el precalentado al arrancar.
+- [ ] Medir en prod: costo del precalentado sobre la S0 (8 reportes en serie) y p50/p95 a las 24 h

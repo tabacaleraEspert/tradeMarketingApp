@@ -1,9 +1,13 @@
 import functools
+import logging
 from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import func as sqlfunc
 
+from .. import database
+from ..config import settings
+from ..utils.shared_cache import SharedTTLCache
 from ..utils.ttl_cache import TTLCache
 
 from ..database import get_db
@@ -30,32 +34,161 @@ from ..hierarchy import get_visible_user_ids, visible_user_ids, visible_pdv_ids
 from ..auth import get_user_role
 import json as _json
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/reports", tags=["Reportes"], dependencies=[Depends(get_current_user)])
 
-# Cache TTL de los reportes del panel de inicio del admin: los 7 endpoints se
+# Cache de los reportes del panel de inicio del admin: los 7 endpoints se
 # disparan a la vez al entrar y, con la DB en S0 (10 DTU), compiten entre sí
-# (p95 medido 2026-08-19: 33-56s en cache-miss simultáneo). Son analytics de
-# lectura — 10 min de staleness son aceptables. Key por (endpoint, solicitante,
-# params) para respetar la visibilidad jerárquica.
+# (p95 medido 2026-12-02: 17-86s en cache-miss simultáneo). Son analytics de
+# lectura. Key por (endpoint, solicitante, params) para respetar la visibilidad
+# jerárquica.
+#
+# Managers: TTLCache por usuario, en memoria de cada worker (10 min).
+# Admins (ven todo, comparten entrada): SharedTTLCache — un solo valor para los
+# 4 workers, y vencido se sirve YA mientras se recalcula en segundo plano. Con
+# ~5 entradas por día al dashboard, el cache de 10 min por worker casi nunca
+# estaba caliente: cada entrada pagaba el cálculo completo. Vigente 30 min;
+# vencido se conserva 90 min más (lo que se ve tiene como mucho 2 h; en
+# horario laboral `prewarm_admin_reports` lo rearma cada ~40 min: el ciclo de
+# 20 min de main.py lo encuentra vigente una vez de cada dos).
 _REPORTS_CACHE = TTLCache(ttl_seconds=600.0)
 
 
-def cached_report(*param_names: str):
-    """Cachea el response del endpoint por (nombre, current_user, params).
+def _cache_version() -> str:
+    """Huella de este archivo: lo que guardó en disco otra versión no se lee."""
+    import hashlib
+    with open(__file__, "rb") as fh:
+        return hashlib.sha1(fh.read()).hexdigest()[:12]
 
-    Requiere que el endpoint reciba `current_user` como kwarg (FastAPI siempre
-    llama con kwargs). Solo para endpoints GET de lectura."""
+
+_REPORTS_SHARED = SharedTTLCache(
+    "reportes",
+    ttl_seconds=1800.0,
+    stale_seconds=5400.0,
+    namespace=f"{settings.resolved_database_url}|{_cache_version()}",
+)
+
+# name -> build(user_id, params) con sesión propia; lo usa el precalentado.
+_ADMIN_BUILDERS: dict = {}
+
+
+def cached_report(*param_names: str):
+    """Cachea el response del endpoint por (nombre, solicitante, params).
+
+    `param_names` tienen que ser TODOS los query params del endpoint: además de
+    armar la key, con ellos se lo vuelve a llamar desde el recálculo en segundo
+    plano. Requiere `db` y `current_user` como kwargs (FastAPI siempre llama
+    con kwargs). Solo para endpoints GET de lectura."""
     def deco(fn):
+        def own_session_build(user_id: int, params: dict):
+            # Corre en un thread de recálculo o en el precalentado, sin request:
+            # sesión y usuario propios (los del request ya se cerraron).
+            def run():
+                db = database.SessionLocal()
+                try:
+                    # Lo que se guarda acá lo ven TODOS los admins: si el usuario
+                    # ya no existe o dejó de resolver como admin, no se guarda un
+                    # reporte recortado a su jerarquía bajo la entrada compartida.
+                    user = db.get(UserModel, user_id)
+                    if user is None or get_user_role(db, user_id) != "admin":
+                        raise RuntimeError(f"reportes: el usuario {user_id} ya no es admin; no se recalcula")
+                    return fn(db=db, current_user=user, **params)
+                finally:
+                    db.close()
+            return run
+
         @functools.wraps(fn)
         def wrapper(**kwargs):
-            # Los admin ven todo (sin filtro jerárquico) → comparten entrada: que Rodri y
-            # Davor abran el dashboard no dispare dos veces los reportes pesados (S0 al 100%).
+            # year/month por defecto = mes actual: se resuelven ANTES de armar
+            # la key, así "sin params" y "mes actual explícito" comparten
+            # entrada y el cambio de mes no sirve el mes anterior.
+            now = datetime.now(timezone.utc)
+            if "year" in param_names and not kwargs.get("year"):
+                kwargs["year"] = now.year
+            if "month" in param_names and not kwargs.get("month"):
+                kwargs["month"] = now.month
+            params = {p: kwargs.get(p) for p in param_names}
             uid = kwargs["current_user"].UserId
-            scope = "admin" if get_user_role(kwargs["db"], uid) == "admin" else uid
-            key = (fn.__name__, scope) + tuple(kwargs.get(p) for p in param_names)
+            if get_user_role(kwargs["db"], uid) == "admin":
+                key = (fn.__name__,) + tuple(params.values())
+                return _REPORTS_SHARED.get_or_build(key, own_session_build(uid, params))
+            key = (fn.__name__, uid) + tuple(params.values())
             return _REPORTS_CACHE.get_or_build(key, lambda: fn(**kwargs))
+
+        _ADMIN_BUILDERS[fn.__name__] = own_session_build
         return wrapper
     return deco
+
+
+def prewarm_admin_reports() -> None:
+    """Deja armados los reportes que abre el Dashboard y la pantalla Reportes
+    (scope admin, params por defecto de esas pantallas). Lo llama el thread de
+    precalentado de `main.py`. En serie: contra la S0 varios a la vez compiten.
+    Lo que está vigente no se recalcula; el lock compartido hace que lo calcule
+    un solo worker."""
+    db = database.SessionLocal()
+    try:
+        admin_id = (
+            db.query(UserModel.UserId)
+            .join(UserRoleModel, UserRoleModel.UserId == UserModel.UserId)
+            .join(RoleModel, RoleModel.RoleId == UserRoleModel.RoleId)
+            .filter(RoleModel.Name == "admin", UserModel.IsActive == True)
+            .order_by(UserModel.UserId)
+            .limit(1)
+            .scalar()
+        )
+    finally:
+        db.close()
+    if admin_id is None:
+        return
+    now = datetime.now(timezone.utc)
+    ym = {"year": now.year, "month": now.month}
+    for name, params in (
+        ("report_summary", ym),
+        ("vendor_ranking", ym),
+        ("channel_coverage", ym),
+        ("perfect_store_scores", {}),
+        ("trending_report", {"months": 3}),   # Dashboard
+        ("trending_report", {"months": 6}),   # Reportes
+        ("smart_alerts", {}),
+        ("report_gps_alerts", {"days": 7, "user_id": None}),
+    ):
+        key = (name,) + tuple(params.values())
+        try:
+            _REPORTS_SHARED.build_if_idle(key, _ADMIN_BUILDERS[name](admin_id, params))
+        except Exception:  # que uno falle no deja sin precalentar al resto
+            logger.exception("reportes: no se pudo precalentar %s", key)
+
+
+# Columnas de Visit que usan los reportes agregados. Traer filas livianas en vez
+# de objetos Visit completos: contra la S0 el tiempo se iba en transferir e
+# hidratar miles de visitas enteras solo para contarlas.
+_VISIT_COLS = (
+    VisitModel.VisitId, VisitModel.UserId, VisitModel.PdvId,
+    VisitModel.Status, VisitModel.OpenedAt, VisitModel.ClosedAt,
+)
+
+
+def _visit_rows(db: Session, *filters, visible=None) -> list:
+    q = db.query(*_VISIT_COLS).filter(*filters)
+    if visible is not None:
+        q = q.filter(VisitModel.UserId.in_(visible))
+    return q.all()
+
+
+def _visit_ids_with(db: Session, child, *filters, visible=None) -> set[int]:
+    """VisitId de las visitas (mismos filtros que `_visit_rows`) que tienen al
+    menos una fila en `child` (VisitCheck, VisitPhoto, VisitAnswer). Con JOIN en
+    vez de `IN (miles de ids)`."""
+    q = (
+        db.query(child.VisitId)
+        .join(VisitModel, VisitModel.VisitId == child.VisitId)
+        .filter(*filters)
+    )
+    if visible is not None:
+        q = q.filter(VisitModel.UserId.in_(visible))
+    return {r[0] for r in q.distinct().all()}
 
 
 def _date_range(year: int, month: int):
@@ -85,10 +218,8 @@ def report_summary(
     visible = visible_user_ids(db, current_user)
     vpdv = visible_pdv_ids(db, current_user)
 
-    vq = db.query(VisitModel).filter(VisitModel.OpenedAt >= first, VisitModel.OpenedAt <= last)
-    if visible is not None:
-        vq = vq.filter(VisitModel.UserId.in_(visible))
-    visits = vq.all()
+    in_month = (VisitModel.OpenedAt >= first, VisitModel.OpenedAt <= last)
+    visits = _visit_rows(db, *in_month, visible=visible)
     total_visits = len(visits)
     closed = [v for v in visits if v.Status and v.Status.upper() in ("CLOSED", "COMPLETED")]
     total_closed = len(closed)
@@ -101,24 +232,9 @@ def report_summary(
     total_pdvs = pdv_count_q.count()
     coverage = round((len(pdv_ids_visited) / total_pdvs * 100) if total_pdvs > 0 else 0)
 
-    # GPS checks
-    visit_ids = [v.VisitId for v in visits]
-    gps_count = 0
-    if visit_ids:
-        gps_count = (
-            db.query(sqlfunc.count(sqlfunc.distinct(VisitCheckModel.VisitId)))
-            .filter(VisitCheckModel.VisitId.in_(visit_ids))
-            .scalar()
-        ) or 0
-
-    # Photos
-    photo_count = 0
-    if visit_ids:
-        photo_count = (
-            db.query(sqlfunc.count(sqlfunc.distinct(VisitPhotoModel.VisitId)))
-            .filter(VisitPhotoModel.VisitId.in_(visit_ids))
-            .scalar()
-        ) or 0
+    # Visitas con GPS / con foto
+    gps_count = len(_visit_ids_with(db, VisitCheckModel, *in_month, visible=visible))
+    photo_count = len(_visit_ids_with(db, VisitPhotoModel, *in_month, visible=visible))
 
     # Average visit duration (minutes)
     durations = []
@@ -162,27 +278,21 @@ def vendor_ranking(
     if visible is not None:
         users_q = users_q.filter(UserModel.UserId.in_(visible))
     users = users_q.all()
-    vq = db.query(VisitModel).filter(VisitModel.OpenedAt >= first, VisitModel.OpenedAt <= last)
-    if visible is not None:
-        vq = vq.filter(VisitModel.UserId.in_(visible))
-    visits = vq.all()
-    visit_ids = [v.VisitId for v in visits]
+    in_month = (VisitModel.OpenedAt >= first, VisitModel.OpenedAt <= last)
+    visits = _visit_rows(db, *in_month, visible=visible)
+    gps_visits = _visit_ids_with(db, VisitCheckModel, *in_month, visible=visible)
+    photo_visits = _visit_ids_with(db, VisitPhotoModel, *in_month, visible=visible)
 
-    # GPS checks by visit
-    gps_visits: set[int] = set()
-    if visit_ids:
-        rows = db.query(VisitCheckModel.VisitId).filter(VisitCheckModel.VisitId.in_(visit_ids)).distinct().all()
-        gps_visits = set(r[0] for r in rows)
-
-    # Photo visits
-    photo_visits: set[int] = set()
-    if visit_ids:
-        rows = db.query(VisitPhotoModel.VisitId).filter(VisitPhotoModel.VisitId.in_(visit_ids)).distinct().all()
-        photo_visits = set(r[0] for r in rows)
+    # Agrupado una vez (antes: por cada usuario se recorrían todas las visitas).
+    visits_by_user: dict[int, list] = {}
+    for v in visits:
+        visits_by_user.setdefault(v.UserId, []).append(v)
+    # Zonas en 1 query (antes: `u.zone` disparaba 1 query por usuario del ranking).
+    zone_names = dict(db.query(ZoneModel.ZoneId, ZoneModel.Name).all())
 
     ranking = []
     for u in users:
-        user_visits = [v for v in visits if v.UserId == u.UserId]
+        user_visits = visits_by_user.get(u.UserId)
         if not user_visits:
             continue
         total = len(user_visits)
@@ -208,9 +318,7 @@ def vendor_ranking(
 
         compliance = round((len(closed) / total * 100) if total > 0 else 0)
 
-        zone_name = ""
-        if u.zone:
-            zone_name = u.zone.Name
+        zone_name = zone_names.get(u.ZoneId, "") if u.ZoneId else ""
 
         ranking.append({
             "userId": u.UserId,
@@ -854,8 +962,11 @@ def perfect_store_scores(
     now = datetime.now(timezone.utc)
     thirty_days_ago = now - timedelta(days=30)
 
-    pdv_q = db.query(PDVModel).filter(PDVModel.IsActive == True)
+    # Universo: PDVs activos (+ visibles). Solo las columnas que usa el reporte.
     vpdv = visible_pdv_ids(db, current_user)
+    pdv_q = db.query(
+        PDVModel.PdvId, PDVModel.Name, PDVModel.ChannelId, PDVModel.Channel, PDVModel.ZoneId,
+    ).filter(PDVModel.IsActive == True)
     if vpdv is not None:
         pdv_q = pdv_q.filter(PDVModel.PdvId.in_(vpdv))
     pdvs = pdv_q.all()
@@ -863,29 +974,20 @@ def perfect_store_scores(
     ch_map = {c.ChannelId: c.Name for c in db.query(ChannelModel).all()}
     zone_map = {z.ZoneId: z.Name for z in db.query(ZoneModel).all()}
 
-    # Visitas de los últimos 30 días, acotadas al universo de PDVs (antes: TODA
-    # la tabla Visit de 30 días sin filtro de PDV/jerarquía — las filas de PDVs
-    # fuera de `pdvs` nunca se leen, solo se transferían/hidrataban de más).
-    recent_visits = (
-        db.query(VisitModel).filter(VisitModel.OpenedAt >= thirty_days_ago, VisitModel.PdvId.in_(pdv_ids)).all()
-        if pdv_ids else []
-    )
+    # Visitas de los últimos 30 días del universo de PDVs. El universo va como
+    # subconsulta (no como `IN (miles de ids)`).
+    universe = db.query(PDVModel.PdvId).filter(PDVModel.IsActive == True)
+    if vpdv is not None:
+        universe = universe.filter(PDVModel.PdvId.in_(vpdv))
+    recent = (VisitModel.OpenedAt >= thirty_days_ago, VisitModel.PdvId.in_(universe))
+    recent_visits = _visit_rows(db, *recent) if pdv_ids else []
     visit_by_pdv: dict[int, list] = {}
     for v in recent_visits:
         visit_by_pdv.setdefault(v.PdvId, []).append(v)
 
-    # GPS checks
-    visit_ids = [v.VisitId for v in recent_visits]
-    gps_visits: set[int] = set()
-    if visit_ids:
-        rows = db.query(VisitCheckModel.VisitId).filter(VisitCheckModel.VisitId.in_(visit_ids)).distinct().all()
-        gps_visits = {r[0] for r in rows}
-
-    # Answers
-    answer_visits: set[int] = set()
-    if visit_ids:
-        rows = db.query(VisitAnswerModel.VisitId).filter(VisitAnswerModel.VisitId.in_(visit_ids)).distinct().all()
-        answer_visits = {r[0] for r in rows}
+    # Visitas con GPS / con respuestas de formulario
+    gps_visits = _visit_ids_with(db, VisitCheckModel, *recent) if recent_visits else set()
+    answer_visits = _visit_ids_with(db, VisitAnswerModel, *recent) if recent_visits else set()
 
     # Route PDV counts (how many times a PDV should be visited = route days in 30d).
     # 1 query con JOIN, acotada a `pdv_ids` (antes: cargaba TODOS los RouteDay de
@@ -896,7 +998,7 @@ def perfect_store_scores(
         rdp_rows = (
             db.query(RouteDayPdvModel.PdvId, sqlfunc.count())
             .join(RouteDayModel, RouteDayModel.RouteDayId == RouteDayPdvModel.RouteDayId)
-            .filter(RouteDayModel.WorkDate >= thirty_days_ago.date(), RouteDayPdvModel.PdvId.in_(pdv_ids))
+            .filter(RouteDayModel.WorkDate >= thirty_days_ago.date(), RouteDayPdvModel.PdvId.in_(universe))
             .group_by(RouteDayPdvModel.PdvId)
             .all()
         )
@@ -1014,19 +1116,12 @@ def trending_report(
     # (el máximo permitido) eran 24 queries). Agrupamos por (año, mes) en Python.
     overall_first = month_specs[0][2]
     overall_last = month_specs[-1][3]
-    vq = db.query(VisitModel).filter(VisitModel.OpenedAt >= overall_first, VisitModel.OpenedAt <= overall_last)
-    if visible is not None:
-        vq = vq.filter(VisitModel.UserId.in_(visible))
+    in_range = (VisitModel.OpenedAt >= overall_first, VisitModel.OpenedAt <= overall_last)
     visits_by_month: dict[tuple[int, int], list] = {}
-    all_visit_ids: list[int] = []
-    for v in vq.all():
+    for v in _visit_rows(db, *in_range, visible=visible):
         visits_by_month.setdefault((v.OpenedAt.year, v.OpenedAt.month), []).append(v)
-        all_visit_ids.append(v.VisitId)
 
-    gps_visit_ids: set[int] = set()
-    if all_visit_ids:
-        rows = db.query(VisitCheckModel.VisitId).filter(VisitCheckModel.VisitId.in_(all_visit_ids)).distinct().all()
-        gps_visit_ids = {r[0] for r in rows}
+    gps_visit_ids = _visit_ids_with(db, VisitCheckModel, *in_range, visible=visible) if visits_by_month else set()
 
     month_names = ["", "Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"]
     for y, m, _first, _last in month_specs:
@@ -1082,7 +1177,7 @@ def smart_alerts(
 
     # 1. PDVs not visited in 14+ days
     fourteen_days_ago = now - timedelta(days=14)
-    active_pdv_q = db.query(PDVModel).filter(PDVModel.IsActive == True)
+    active_pdv_q = db.query(PDVModel.PdvId, PDVModel.Name, PDVModel.Channel).filter(PDVModel.IsActive == True)
     if vpdv is not None:
         active_pdv_q = active_pdv_q.filter(PDVModel.PdvId.in_(vpdv))
     active_pdvs = active_pdv_q.all()
