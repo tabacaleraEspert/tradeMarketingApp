@@ -1683,7 +1683,12 @@ def pdv_analytics(
     current_user: UserModel = Depends(get_current_user),
 ):
     """Analytics de PDVs (filtrado por jerarquía): estado, distribución, actividad."""
-    pdv_q = db.query(PDVModel)
+    # Solo las columnas que se cuentan: traer los ~10.600 PDVs como objetos
+    # completos (todas las columnas + armado ORM) era casi todo el tiempo.
+    pdv_q = db.query(
+        PDVModel.PdvId, PDVModel.IsActive, PDVModel.Lat, PDVModel.Lon, PDVModel.AssignedUserId,
+        PDVModel.ChannelId, PDVModel.Channel, PDVModel.ZoneId, PDVModel.Category,
+    )
     vpdv = visible_pdv_ids(db, current_user)
     if vpdv is not None:
         pdv_q = pdv_q.filter(PDVModel.PdvId.in_(vpdv))
