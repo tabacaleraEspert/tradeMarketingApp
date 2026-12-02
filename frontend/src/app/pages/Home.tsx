@@ -12,18 +12,13 @@ import { getCurrentUser } from "../lib/auth";
 import { useSelectedDate } from "../lib/SelectedDateContext";
 import {
   routeDayPdvToPointOfSaleUI, incidentToAlertUI, notificationToAlertUI,
-  pdvsApi, productsApi, formsApi, dashboardApi, visitsApi,
-  channelsApi, subchannelsApi, chainsApi, supplierTypesApi, supplierProductTypesApi, zonesApi,
-  usersApi, mandatoryActivitiesApi, pdvSuppliersApi, pdvProductCategoriesApi, suppliersApi,
+  pdvsApi, dashboardApi, visitsApi, usersApi,
   useIncidentsWithPdvNames, useActiveNotifications,
 } from "@/lib/api";
 import { fetchRouteDayPdvsForDate } from "@/lib/api/hooks";
 import { useQuery } from "@/lib/api/useQuery";
-import { fetchWithCache, writeCache } from "@/lib/offline";
-import { ZONE_SUPPLIERS_CACHE_KEY } from "@/lib/suppliers";
-import { CHAINS_CACHE_KEY } from "@/lib/chains";
-import { loadPopMaterials } from "@/lib/popMaterials";
-import { precachePdvs } from "@/lib/pdvOfflineBundle";
+import { fetchWithCache } from "@/lib/offline";
+import { offlineReadyToday } from "@/lib/offlineDownload";
 import type { DashboardHomeData } from "@/lib/api/services";
 
 /** Timezone-safe Date → YYYY-MM-DD */
@@ -148,88 +143,10 @@ export function Home() {
     return () => document.removeEventListener("visibilitychange", onVisible);
   }, [refetchHome]);
 
-  // Pre-fetch data needed for offline — once per session, not on every navigation
-  const [cacheProgress, setCacheProgress] = useState<{ done: number; total: number } | null>(null);
-  const CACHE_SESSION_KEY = "espert.offline_cached_today";
-
-  const runOfflinePreCache = useCallback(() => {
-    if (!navigator.onLine || routeDayPdvs.length === 0) return;
-
-    // Mark as running so we don't re-trigger
-    sessionStorage.setItem(CACHE_SESSION_KEY, dateStr);
-    setCacheProgress({ done: 0, total: 0 });
-
-    const schedule = typeof requestIdleCallback === "function" ? requestIdleCallback : (fn: () => void) => setTimeout(fn, 200);
-    schedule(async () => {
-      let done = 0;
-      let total = 0;
-      const track = <T,>(p: Promise<T>): Promise<T> => {
-        total++;
-        setCacheProgress((prev) => ({ done: prev?.done ?? 0, total }));
-        return p.finally(() => {
-          done++;
-          setCacheProgress({ done, total });
-        });
-      };
-
-      // Per-PDV data for today's route
-      // Ficha + proveedores + categorías de todos los PDVs en un solo pedido
-      // (antes: 3 pedidos por PDV en paralelo).
-      track(precachePdvs(routeDayPdvs.map((rdp) => rdp.PdvId)).then((complete) => {
-        // No se pudo traer (sin señal, servidor caído): que la próxima vez que
-        // se abra el Inicio lo vuelva a intentar, en vez de darlo por hecho.
-        if (!complete) sessionStorage.removeItem(CACHE_SESSION_KEY);
-      }));
-      // Cache zone suppliers once using first real PDV (all PDVs in zone return same suppliers)
-      const firstPdvId = routeDayPdvs[0].PdvId;
-      track(fetchWithCache(`zone_suppliers_pdv_${firstPdvId}`, () => pdvSuppliersApi.searchZone(firstPdvId))
-        .then((data: any) => writeCache("zone_suppliers_all", data))
-        .catch(() => {}));
-      // Reference data
-      const zoneId = currentUser.zoneId;
-      track(fetchWithCache(`pdvs_${zoneId ?? "all"}_all`, () => pdvsApi.list(zoneId ? { zone_id: zoneId } : {})).catch(() => {}));
-      track(fetchWithCache("products_all", () => productsApi.list()).catch(() => {}));
-      track(fetchWithCache("products_active", () => productsApi.list({ active_only: true })).catch(() => {}));
-      track(fetchWithCache("supplier_types", () => supplierTypesApi.list()).catch(() => {}));
-      track(fetchWithCache("supplier_product_types", () => supplierProductTypesApi.list()).catch(() => {}));
-      // Catálogo material POP (artículos MKT) — censo y colocación offline
-      track(loadPopMaterials().catch(() => {}));
-      // Catálogo de proveedores de la zona (censo offline / PDVs temporales)
-      track(fetchWithCache(ZONE_SUPPLIERS_CACHE_KEY, () => suppliersApi.list()).catch(() => {}));
-      track(fetchWithCache("zones", () => zonesApi.list()).catch(() => {}));
-      track(fetchWithCache("users", () => usersApi.list()).catch(() => {}));
-      track(fetchWithCache("mandatory_activities", () => mandatoryActivitiesApi.list({ active_only: true })).catch(() => {}));
-      // Channels + subchannels
-      track(fetchWithCache("channels", () => channelsApi.list()).then((chs: any[]) => {
-        for (const ch of chs) track(fetchWithCache(`subchannels_${ch.ChannelId}`, () => subchannelsApi.list(ch.ChannelId)).catch(() => {}));
-      }).catch(() => {}));
-      // Cadenas / banderas (alta de PDV offline)
-      track(fetchWithCache(CHAINS_CACHE_KEY, () => chainsApi.list()).catch(() => {}));
-      // Forms + questions
-      track(fetchWithCache("forms_active", () => formsApi.list({ limit: 200 })).then((forms: any[]) => {
-        for (const f of forms) track(fetchWithCache(`form_questions_${f.FormId}`, () => formsApi.listQuestions(f.FormId)).catch(() => {}));
-      }).catch(() => {}));
-      // User visits + open visit PDV data
-      const uid = Number(currentUser.id);
-      track(fetchWithCache(`visits_user_${uid}`, () => visitsApi.list({ user_id: uid })).then((visits: any[]) => {
-        for (const v of visits) {
-          if (v.Status === "OPEN" || v.Status === "IN_PROGRESS") {
-            track(fetchWithCache(`pdv_${v.PdvId}`, () => pdvsApi.get(v.PdvId)).catch(() => {}));
-            track(fetchWithCache(`visits_pdv_${v.PdvId}`, () => visitsApi.list({ pdv_id: v.PdvId })).catch(() => {}));
-            track(fetchWithCache(`pdv_suppliers_${v.PdvId}`, () => pdvSuppliersApi.list(v.PdvId)).catch(() => {}));
-            track(fetchWithCache(`pdv_categories_${v.PdvId}`, () => pdvProductCategoriesApi.list(v.PdvId)).catch(() => {}));
-          }
-        }
-      }).catch(() => {}));
-    });
-  }, [routeDayPdvs, dateStr, currentUser.id, currentUser.zoneId]);
-
-  // Auto-run precache once per session (or when date changes)
-  useEffect(() => {
-    const cached = sessionStorage.getItem(CACHE_SESSION_KEY);
-    if (cached === dateStr) return; // already cached for today
-    if (routeDayPdvs.length > 0) runOfflinePreCache();
-  }, [routeDayPdvs, dateStr, runOfflinePreCache]);
+  // Los datos para trabajar sin señal se descargan a mano desde el Perfil
+  // ("Descargar para modo offline"); acá solo se muestra si ya están.
+  // La descarga es de la ruta de HOY: mirando otro día no se da por lista.
+  const offlineReady = isToday && offlineReadyToday(Number(currentUser.id));
 
   const allPointsOfSale = useMemo(() => routeDayPdvs.map(routeDayPdvToPointOfSaleUI), [routeDayPdvs]);
   const alerts = useMemo(() => [...incidents.map(incidentToAlertUI), ...notifications.map(notificationToAlertUI)], [incidents, notifications]);
@@ -298,35 +215,20 @@ export function Home() {
             <h1 className="text-lg font-bold mt-0.5">{greeting()}, {currentUser.name.split(" ")[0]}</h1>
             {/* Badge offline-ready: feedback persistente al usuario sobre si los
                 datos están cacheados para operar sin conexión. */}
-            {(() => {
-              const isCaching = cacheProgress && cacheProgress.total > 0 && cacheProgress.done < cacheProgress.total;
-              const cachedToday = sessionStorage.getItem(CACHE_SESSION_KEY) === dateStr;
-              const isReady = cacheProgress
-                ? cacheProgress.total > 0 && cacheProgress.done >= cacheProgress.total
-                : cachedToday;
-              if (isCaching) {
-                return (
-                  <span className="inline-flex items-center gap-1 mt-1 text-[10px] text-amber-300/90">
-                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-                    Cargando offline {cacheProgress!.done}/{cacheProgress!.total}
-                  </span>
-                );
-              }
-              if (isReady) {
-                return (
-                  <span className="inline-flex items-center gap-1 mt-1 text-[10px] text-green-300/90">
-                    <span className="w-1.5 h-1.5 rounded-full bg-green-400" />
-                    Offline listo
-                  </span>
-                );
-              }
-              return (
-                <span className="inline-flex items-center gap-1 mt-1 text-[10px] text-[#979B9B]">
-                  <span className="w-1.5 h-1.5 rounded-full bg-white/30" />
-                  Sin datos offline
-                </span>
-              );
-            })()}
+            {offlineReady ? (
+              <span className="inline-flex items-center gap-1 mt-1 text-[10px] text-green-300/90">
+                <span className="w-1.5 h-1.5 rounded-full bg-green-400" />
+                Offline listo
+              </span>
+            ) : (
+              <button
+                onClick={() => navigate("/profile")}
+                className="inline-flex items-center gap-1 mt-1 text-[10px] text-[#979B9B] underline underline-offset-2"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-white/30" />
+                Sin datos offline · Descargar
+              </button>
+            )}
           </div>
           <div className="flex items-center gap-1.5">
             {!isToday && (
@@ -489,32 +391,6 @@ export function Home() {
               </div>
             </CardContent>
           </Card>
-        )}
-
-        {/* Offline cache progress — below next visit card */}
-        {cacheProgress && cacheProgress.done < cacheProgress.total && (
-          <div className="py-1.5">
-            <div className="flex items-center gap-2 text-[11px] text-muted-foreground mb-1">
-              <div className="w-3 h-3 border-2 border-[#A48242] border-t-transparent rounded-full animate-spin" />
-              <span>Preparando datos offline... {cacheProgress.done}/{cacheProgress.total}</span>
-            </div>
-            <div className="h-1.5 bg-muted rounded-full overflow-hidden">
-              <div
-                className="h-full bg-[#A48242] rounded-full transition-all duration-300"
-                style={{ width: `${Math.round((cacheProgress.done / cacheProgress.total) * 100)}%` }}
-              />
-            </div>
-          </div>
-        )}
-        {cacheProgress && cacheProgress.done > 0 && cacheProgress.done >= cacheProgress.total && (
-          <button
-            onClick={() => { sessionStorage.removeItem(CACHE_SESSION_KEY); runOfflinePreCache(); }}
-            className="flex items-center gap-2 text-[11px] text-green-600 py-1"
-          >
-            <CheckCircle2 size={14} />
-            <span>Datos offline listos</span>
-            <span className="text-muted-foreground ml-1">(tocar para recargar)</span>
-          </button>
         )}
 
         {/* All done */}

@@ -397,3 +397,9 @@ Causa: `_REPORTS_CACHE` es TTLCache 10 min por worker (4 workers) y hay ~5 entra
 - Ojo: la APK (Capacitor) lleva el frontend adentro: los que usan la app instalada siguen con el precacheo viejo hasta el próximo build de APK. La web/PWA lo toma con el deploy.
 - [ ] Build + distribución de APK con el cambio
 - [ ] Medir ráfagas de `/pdvs/{id}` a los 7 días
+
+### 5. Descarga offline manual (decisión Davor 2026-12-02)
+- [x] Inicio ya no descarga solo; botón "Descargar para modo offline" en Perfil (`lib/offlineDownload.ts`): ruta de HOY del propio usuario + catálogos, estado por usuario en `espert.offline_download`, una sola descarga a la vez, "listo" solo si todo vino de la red.
+- Causa probable de la ráfaga de 1.353 pedidos: el Inicio viejo, abierto por un admin, precacheaba la ruta de todo el equipo.
+- [ ] Avisar a los vendedores (web/PWA): sin tocar el botón no hay datos sin señal
+- [ ] APK nueva: la instalada sigue con la descarga automática vieja
