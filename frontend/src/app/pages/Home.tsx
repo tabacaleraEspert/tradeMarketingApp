@@ -175,7 +175,11 @@ export function Home() {
       // Per-PDV data for today's route
       // Ficha + proveedores + categorías de todos los PDVs en un solo pedido
       // (antes: 3 pedidos por PDV en paralelo).
-      track(precachePdvs(routeDayPdvs.map((rdp) => rdp.PdvId)));
+      track(precachePdvs(routeDayPdvs.map((rdp) => rdp.PdvId)).then((complete) => {
+        // No se pudo traer (sin señal, servidor caído): que la próxima vez que
+        // se abra el Inicio lo vuelva a intentar, en vez de darlo por hecho.
+        if (!complete) sessionStorage.removeItem(CACHE_SESSION_KEY);
+      }));
       // Cache zone suppliers once using first real PDV (all PDVs in zone return same suppliers)
       const firstPdvId = routeDayPdvs[0].PdvId;
       track(fetchWithCache(`zone_suppliers_pdv_${firstPdvId}`, () => pdvSuppliersApi.searchZone(firstPdvId))

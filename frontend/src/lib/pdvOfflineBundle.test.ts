@@ -37,7 +37,7 @@ describe("precachePdvs", () => {
       suppliers: { 1: [{ PdvSupplierId: 9 }], 2: [] },
       categories: { 1: [], 2: [{ Category: "Vapers" }] },
     });
-    await precachePdvs([1, 2, 1]);
+    expect(await precachePdvs([1, 2, 1])).toBe(true);
     expect(offlineBundle).toHaveBeenCalledTimes(1);
     expect(offlineBundle).toHaveBeenCalledWith([1, 2]);
     expect(get).not.toHaveBeenCalled();
@@ -64,11 +64,20 @@ describe("precachePdvs", () => {
     expect(store.has("pdv_suppliers_5") && store.has("pdv_categories_5")).toBe(true);
   });
 
-  it("sin señal: no insiste por PDV ni pisa lo guardado", async () => {
+  it("sin señal: reintenta una vez, no insiste por PDV, no pisa lo guardado y avisa", async () => {
     store.set("pdv_5", { PdvId: 5, viejo: true });
     offlineBundle.mockRejectedValue(new ApiError("sin red", 0));
-    await expect(precachePdvs([5])).resolves.toBeUndefined();
+    await expect(precachePdvs([5], 0)).resolves.toBe(false);
+    expect(offlineBundle).toHaveBeenCalledTimes(2);
     expect(get).not.toHaveBeenCalled();
     expect(store.get("pdv_5")).toEqual({ PdvId: 5, viejo: true });
+  });
+
+  it("un corte y después anda: queda guardado y completo", async () => {
+    offlineBundle
+      .mockRejectedValueOnce(new ApiError("500", 500))
+      .mockResolvedValue({ pdvs: { 5: { PdvId: 5 } }, suppliers: { 5: [] }, categories: { 5: [] } });
+    await expect(precachePdvs([5], 0)).resolves.toBe(true);
+    expect(store.get("pdv_5")).toEqual({ PdvId: 5 });
   });
 });

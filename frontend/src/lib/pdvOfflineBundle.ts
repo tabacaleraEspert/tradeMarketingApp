@@ -23,25 +23,47 @@ async function precacheOneByOne(pdvIds: number[]): Promise<void> {
   ]));
 }
 
+const RETRY_DELAY_MS = 4000;
+const WRITE_BATCH = 20;
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function fetchBundle(chunk: number[], retryDelayMs: number) {
+  try {
+    return await pdvsApi.offlineBundle(chunk);
+  } catch (err) {
+    if (bundleUnsupported(err)) throw err;
+    // Un pedido reemplaza a muchos: si se corta, se pierde la tanda entera.
+    // Un reintento (no 3 pedidos por PDV contra un backend que no responde).
+    await pause(retryDelayMs);
+    return await pdvsApi.offlineBundle(chunk);
+  }
+}
+
 /** Deja en el cache offline `pdv_{id}`, `pdv_suppliers_{id}` y
- *  `pdv_categories_{id}` de cada PDV. No tira: sin red no guarda nada y lo que
- *  ya estaba guardado queda como estaba. */
-export async function precachePdvs(pdvIds: number[]): Promise<void> {
+ *  `pdv_categories_{id}` de cada PDV. No tira. Devuelve `false` si alguna
+ *  tanda no se pudo traer (sin señal, servidor caído): lo que ya estaba
+ *  guardado queda como estaba y quien llama puede reintentar más tarde. */
+export async function precachePdvs(pdvIds: number[], retryDelayMs: number = RETRY_DELAY_MS): Promise<boolean> {
   const ids = [...new Set(pdvIds)];
+  let complete = true;
   for (let i = 0; i < ids.length; i += CHUNK) {
     const chunk = ids.slice(i, i + CHUNK);
     try {
-      const bundle = await pdvsApi.offlineBundle(chunk);
-      for (const id of chunk) {
+      const bundle = await fetchBundle(chunk, retryDelayMs);
+      for (let j = 0; j < chunk.length; j++) {
+        const id = chunk[j];
         const pdv = bundle.pdvs[id];
         if (pdv) writeCache(`pdv_${id}`, pdv);
         writeCache(`pdv_suppliers_${id}`, bundle.suppliers[id] ?? []);
         writeCache(`pdv_categories_${id}`, bundle.categories[id] ?? []);
+        // Las escrituras son sincrónicas: se cede el hilo cada tanto para no
+        // congelar la pantalla en un teléfono lento.
+        if ((j + 1) % WRITE_BATCH === 0) await pause(0);
       }
     } catch (err) {
       if (bundleUnsupported(err)) await precacheOneByOne(chunk);
-      // Cualquier otro error (sin señal, servidor caído): no se insiste con
-      // 3 pedidos por PDV contra un backend que ya no responde.
+      else complete = false;
     }
   }
+  return complete;
 }
