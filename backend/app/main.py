@@ -1,5 +1,6 @@
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -37,6 +38,10 @@ app = FastAPI(
 )
 
 _allowed_origins = [o.strip() for o in settings.frontend_origin.split(",") if o.strip()] if settings.frontend_origin else ["*"]
+# Respuestas comprimidas: el JSON de esta API comprime ~8x (el Inicio de un admin
+# son 227 KB → 27 KB) y los vendedores están en redes móviles. Las respuestas
+# chicas y el SSE del asistente (text/event-stream) no se comprimen.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_origins,
