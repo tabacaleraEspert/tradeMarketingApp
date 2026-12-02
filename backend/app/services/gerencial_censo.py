@@ -10,13 +10,17 @@ Estas solapas NO usan los meses del filtro (definición del negocio, "Notas para
 desarrollo" §1): por cada PDV y producto manda el dato más reciente de todo el
 histórico. Sí respetan área y TM Rep.
 
-Definiciones — las mismas que Inteligencia (`services/intelligence.py`), para
-que las dos pantallas den el mismo número:
+Definiciones:
 
+- **Universo**: los PDVs activos EN RUTA FOCO vigente — el mismo "En ruta
+  foco" del embudo de Universo. Es el denominador de toda cobertura (decisión
+  de Davor, 02/12/2026; antes eran los censados). OJO: por eso ya no coincide
+  con Inteligencia (`services/intelligence.py`), que sigue sobre censados.
 - **Censado**: PDV activo con al menos un producto relevado (de cualquier
-  fabricante). Es el denominador de toda cobertura.
-- **Cobertura de una familia**: censados que trabajan al menos un SKU de la
-  familia. "Espert" = al menos un SKU propio.
+  fabricante). Un PDV en ruta foco sin censar cuenta en el denominador y no
+  suma cobertura; en Categorización cae en "No cuenta".
+- **Cobertura de una familia**: PDVs en ruta foco que trabajan al menos un SKU
+  de la familia. "Espert" = al menos un SKU propio.
 - **Quiebre**: PDVs con el SKU en quiebre sobre los PDVs que lo trabajan.
 - **Precio**: mediana de los precios válidos (`kpi_engine.filter_price_outliers`).
 - **Categorización**: nivel de la rúbrica de cobertura configurable
@@ -24,9 +28,9 @@ que las dos pantallas den el mismo número:
   no se le relevó ninguna marca de la rúbrica queda en "No cuenta" (misma
   decisión que el embudo: ver `gerencial.py`).
 
-Filtros: con TM Rep manda el rep (su cartera = `PDV.AssignedUserId`). Con área,
-las tablas por área y las tarjetas cortan por la zona del PDV; las tablas por
-TM Rep, por la zona del rep. Igual que Universo y Equipo.
+Filtros: con TM Rep manda el rep (su cartera = los PDVs de sus rutas foco). Con
+área, las tablas por área y las tarjetas cortan por la zona del PDV; las tablas
+por TM Rep, por la zona del rep. Igual que Universo y Equipo.
 
 Costo: una consulta trae el último dato por (PDV, SKU propio) — decenas de miles
 de filas, no el medio millón del histórico — y otra los PDVs censados. El
@@ -219,14 +223,12 @@ def build_censo(
         zone_id = None  # el rep manda (mismo criterio que Universo)
     families = _family_ids(snap)
 
-    # Alcance por PDV: zona del PDV; con rep, su cartera.
-    # `p in base.pdv_zone`: base y censo se cachean por separado; un PDV dado de
-    # baja entre uno y otro no debe aparecer como "Sin zona".
+    # Alcance: PDVs activos en ruta foco (mismo corte que "En ruta foco" de
+    # Universo); zona del PDV y, con rep, los de sus rutas foco.
     scope = {
-        p for p in snap.censados
-        if p in base.pdv_zone
-        and (zone_id is None or base.pdv_zone.get(p) == zone_id)
-        and (user_id is None or base.pdv_assigned.get(p) == user_id)
+        p for p in base.focus_owner
+        if (zone_id is None or base.pdv_zone.get(p) == zone_id)
+        and (user_id is None or user_id in base.focus_owners(p))
     }
     n = len(scope)
 
@@ -243,11 +245,11 @@ def build_censo(
         by_zone[base.pdv_zone.get(p)].add(p)
     table_keys = ("Espert",) + FAMILIES
     areas = [
-        {"zoneId": zid, "area": base.zone_label(zid), "censados": len(pdvs),
+        {"zoneId": zid, "area": base.zone_label(zid), "enRutaFoco": len(pdvs),
          **_coverage_cells(snap, pdvs, families, table_keys)}
         for zid, pdvs in by_zone.items()
     ]
-    areas.sort(key=lambda a: (a["zoneId"] is None, -a["censados"], a["area"]))
+    areas.sort(key=lambda a: (a["zoneId"] is None, -a["enRutaFoco"], a["area"]))
 
     # ── Producto: por marca y por SKU ──────────────────────────────────────
     def product_cell(ids: set[int]) -> dict[str, Any]:
@@ -280,10 +282,10 @@ def build_censo(
     ]
     rep_set = set(rep_ids)
     cartera: dict[int, set[int]] = defaultdict(set)
-    for p in snap.censados:
-        uid = base.pdv_assigned.get(p)
-        if uid in rep_set:
-            cartera[uid].add(p)
+    for p in base.focus_owner:
+        for uid in base.focus_owners(p):
+            if uid in rep_set:
+                cartera[uid].add(p)
 
     def categories(pdvs: set[int]) -> dict[str, Any]:
         counts = {c: 0 for c in CATEGORIES}
@@ -291,7 +293,7 @@ def build_censo(
             counts[snap.level.get(p, "no_cuenta")] += 1
         good = sum(counts[c] for c in GOOD_OR_BETTER)
         return {
-            "censados": len(pdvs),
+            "enRutaFoco": len(pdvs),
             "conteo": counts,
             "pct": {c: _pct(counts[c], len(pdvs)) for c in CATEGORIES},
             "buenoOMas": good,
@@ -302,21 +304,22 @@ def build_censo(
     for uid in rep_ids:
         pdvs = cartera.get(uid, set())
         if not pdvs:
-            continue  # sin cartera censada no hay nada que mostrar
+            continue  # sin PDVs en ruta foco no hay nada que mostrar
         ident = {
             "id": uid,
             "nombre": base.user_name.get(uid, f"Usuario {uid}"),
             "zoneId": base.user_zone.get(uid),
             "area": base.zone_label(base.user_zone.get(uid)),
         }
-        cobertura_reps.append({**ident, "censados": len(pdvs), **_coverage_cells(snap, pdvs, families, table_keys)})
+        cobertura_reps.append({**ident, "enRutaFoco": len(pdvs), **_coverage_cells(snap, pdvs, families, table_keys)})
         categorizacion_reps.append({**ident, **categories(pdvs)})
-    cobertura_reps.sort(key=lambda r: (-r["censados"], r["nombre"]))
-    categorizacion_reps.sort(key=lambda r: (-r["censados"], r["nombre"]))
+    cobertura_reps.sort(key=lambda r: (-r["enRutaFoco"], r["nombre"]))
+    categorizacion_reps.sort(key=lambda r: (-r["enRutaFoco"], r["nombre"]))
     all_cartera = set().union(*cartera.values()) if cartera else set()
 
     return {
-        "censados": n,
+        "enRutaFoco": n,
+        "censados": len(scope & snap.censados),  # informativo: cuántos del universo tienen censo
         "familias": list(FAMILIES),
         "marcas": {"cards": cards, "areas": areas},
         "producto": {"marcas": marcas_producto},

@@ -17,10 +17,10 @@ export function CoberturaTable({
   const cols: Record<string, (r: GerencialCensoRep) => SortValue> = {
     nombre: (r) => r.nombre,
     area: (r) => r.area,
-    censados: (r) => r.censados,
+    enRutaFoco: (r) => r.enRutaFoco,
   };
   for (const f of families) cols[f] = (r) => r[f] as number | null;
-  const { sorted: rows, sort, toggle } = useSort(data.coberturaReps, cols, { key: "censados", dir: "desc" });
+  const { sorted: rows, sort, toggle } = useSort(data.coberturaReps, cols, { key: "enRutaFoco", dir: "desc" });
   const h = { sort, onSort: toggle };
   const heat = useMemo(
     () => Object.fromEntries(families.map((f) => [f, terciles(rows.map((r) => r[f] as number | null))])),
@@ -30,14 +30,14 @@ export function CoberturaTable({
   return (
     <TableCard
       title="Cobertura de productos por TM Rep"
-      hint="% de los PDVs censados de la cartera de cada TM Rep con al menos un SKU de la familia. Último censo de cada PDV: no depende del período."
+      hint="% de los PDVs en ruta foco de cada TM Rep con al menos un SKU de la familia (los que no tienen censo cuentan como sin cobertura). Último censo de cada PDV: no depende del período."
     >
       <table className="w-full text-xs tabular-nums">
         <thead>
           <tr>
             <SortTH label="TM Rep" col="nombre" align="left" {...h} />
             <SortTH label="Área" col="area" align="left" {...h} />
-            <SortTH label="Censados" col="censados" {...h} />
+            <SortTH label="En ruta foco" col="enRutaFoco" {...h} />
             {families.map((f) => <SortTH key={f} label={f} col={f} align="center" {...h} />)}
           </tr>
         </thead>
@@ -45,7 +45,7 @@ export function CoberturaTable({
           {rows.length === 0 && (
             <tr className="border-t border-border/60">
               <td colSpan={families.length + 3} className="px-3 py-6 text-center text-muted-foreground">
-                No hay TM Reps con cartera censada para este filtro.
+                No hay TM Reps con PDVs en ruta foco para este filtro.
               </td>
             </tr>
           )}
@@ -62,7 +62,7 @@ export function CoberturaTable({
               >
                 <td className={`${TD} text-left font-medium text-foreground`}>{r.nombre}</td>
                 <td className={`${TD} text-left text-muted-foreground max-w-[7.5rem] truncate`} title={r.area}>{r.area || DASH}</td>
-                <td className={TD}>{nf(r.censados)}</td>
+                <td className={TD}>{nf(r.enRutaFoco)}</td>
                 {families.map((f) => (
                   <td key={f} className={`${TD} text-center`}>
                     <HeatPill text={pct(r[f] as number | null)} band={heat[f][i]} />

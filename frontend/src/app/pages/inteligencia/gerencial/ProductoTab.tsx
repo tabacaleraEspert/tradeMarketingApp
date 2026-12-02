@@ -34,7 +34,7 @@ export function ProductoTab({ data }: { data: GerencialCenso }) {
   return (
     <Card className="gap-0 p-4 min-w-0">
       <p className="mb-3 text-xs text-muted-foreground">
-        Sobre {nf(data.censados)} PDVs censados. Elegí un SKU en cada marca para ver solo ese producto.
+        Sobre {nf(data.enRutaFoco)} PDVs en ruta foco ({nf(data.censados)} con censo). Elegí un SKU en cada marca para ver solo ese producto.
       </p>
       <div className="overflow-x-auto pb-1 [contain:inline-size]">
         <div className="grid gap-x-2 gap-y-2" style={grid}>

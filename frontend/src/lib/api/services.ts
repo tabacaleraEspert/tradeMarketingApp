@@ -1932,7 +1932,7 @@ export type GerencialFamilyPcts = Record<string, number | null>;
 export interface GerencialCensoArea {
   zoneId: number | null;
   area: string;
-  censados: number;
+  enRutaFoco: number;
   [family: string]: number | string | null;
 }
 
@@ -1941,7 +1941,7 @@ export interface GerencialCensoRep {
   nombre: string;
   zoneId: number | null;
   area: string;
-  censados: number;
+  enRutaFoco: number;
   [family: string]: number | string | null;
 }
 
@@ -1963,7 +1963,7 @@ export interface GerencialProductoMarca {
 export type GerencialCategoria = "no_cuenta" | "regular" | "bueno" | "muy_bueno" | "excelente";
 
 export interface GerencialCategorias {
-  censados: number;
+  enRutaFoco: number;
   conteo: Record<GerencialCategoria, number>;
   pct: Record<GerencialCategoria, number | null>;
   buenoOMas: number;
@@ -1979,6 +1979,9 @@ export interface GerencialCategoriasRep extends GerencialCategorias {
 
 /** Lo que sale del último censo de cada PDV (no depende del período). */
 export interface GerencialCenso {
+  /** Denominador de toda cobertura: PDVs en ruta foco del filtro. */
+  enRutaFoco: number;
+  /** Cuántos de esos tienen censo (informativo). */
   censados: number;
   familias: string[];
   marcas: {

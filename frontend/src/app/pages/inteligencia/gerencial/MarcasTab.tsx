@@ -32,10 +32,10 @@ export function MarcasTab({
   const families = ["Espert", ...data.familias];
   const cols: Record<string, (r: GerencialCensoArea) => SortValue> = {
     area: (r) => r.area,
-    censados: (r) => r.censados,
+    enRutaFoco: (r) => r.enRutaFoco,
   };
   for (const f of families) cols[f] = (r) => r[f] as number | null;
-  const { sorted: rows, sort, toggle } = useSort(data.marcas.areas, cols, { key: "censados", dir: "desc" });
+  const { sorted: rows, sort, toggle } = useSort(data.marcas.areas, cols, { key: "enRutaFoco", dir: "desc" });
   const h = { sort, onSort: toggle };
 
   return (
@@ -47,20 +47,20 @@ export function MarcasTab({
             label={CARD_LABEL[c.key] ?? `Cobertura flia. ${c.key}`}
             value={pct(c.pct)}
             barPct={c.pct}
-            sub={`${nf(c.pdvs)} de ${nf(data.censados)} PDVs censados`}
+            sub={`${nf(c.pdvs)} de ${nf(data.enRutaFoco)} PDVs en ruta foco`}
           />
         ))}
       </div>
 
       <TableCard
         title="Cobertura por área y familia"
-        hint="% de PDVs censados con al menos un SKU de la familia. Tocá un área para filtrar, o un título para ordenar."
+        hint="% de PDVs en ruta foco con al menos un SKU de la familia (los que no tienen censo cuentan como sin cobertura). Tocá un área para filtrar, o un título para ordenar."
       >
         <table className="w-full text-xs tabular-nums">
           <thead>
             <tr>
               <SortTH label="Área" col="area" align="left" {...h} />
-              <SortTH label="Censados" col="censados" {...h} />
+              <SortTH label="En ruta foco" col="enRutaFoco" {...h} />
               {families.map((f) => <SortTH key={f} label={f} col={f} align="center" {...h} />)}
             </tr>
           </thead>
@@ -68,7 +68,7 @@ export function MarcasTab({
             {rows.length === 0 && (
               <tr className="border-t border-border/60">
                 <td colSpan={families.length + 2} className="px-3 py-6 text-center text-muted-foreground">
-                  No hay PDVs censados para este filtro.
+                  No hay PDVs en ruta foco para este filtro.
                 </td>
               </tr>
             )}
@@ -85,7 +85,7 @@ export function MarcasTab({
                   title={clickable ? `Filtrar por ${r.area}` : undefined}
                 >
                   <td className={`${TD} text-left font-medium text-foreground`}>{r.area}</td>
-                  <td className={TD}>{nf(r.censados)}</td>
+                  <td className={TD}>{nf(r.enRutaFoco)}</td>
                   {families.map((f) => (
                     <td key={f} className={`${TD} text-center`}><ShadePill value={r[f] as number | null} /></td>
                   ))}
