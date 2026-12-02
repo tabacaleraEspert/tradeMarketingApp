@@ -31,6 +31,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ..auth import get_current_user, require_role
+from ..config import settings
 from ..database import SessionLocal, get_db
 from ..hierarchy import visible_user_ids
 from ..models import (
@@ -53,6 +54,7 @@ from ..models import (
 )
 from ..models.route import route_is_live
 from ..services import tmr_dashboard as tmr
+from ..utils.shared_cache import SharedTTLCache
 from ..services.kpi_engine import (
     BUSINESS_TZ,
     GOOD_OR_BETTER,
@@ -196,6 +198,7 @@ def _invalidate_kpi_cache() -> None:
     no esperar el TTL."""
     _KPI_VARIABLE_CACHE.clear()
     _TMR_CACHE.clear()
+    _TMR_SHARED.clear()
 
 
 # Cache TTL de las respuestas del Tablero TMR (`/kpi/tmr/*`). Mismo esquema
@@ -220,6 +223,36 @@ def _tmr_cached(key: tuple, build):
         _TMR_CACHE.clear()
     _TMR_CACHE[key] = (_kpi_cache_clock(), value)
     return value
+
+
+# `routes` + `pdvs` de un vendedor: se piden siempre juntos y en paralelo, y
+# cada uno cargaba el mismo contexto con el escaneo de cobertura. Se arman los
+# dos de una sola carga y se guardan compartidos entre los workers de gunicorn
+# (los dos pedidos suelen caer en workers distintos: un cache por worker no
+# los junta). Mismo TTL que `_TMR_CACHE` y sin servir vencidos: el vendedor ve
+# su gestión con el mismo atraso máximo que antes.
+def _file_version(path: str) -> str:
+    import hashlib
+    with open(path, "rb") as fh:
+        return hashlib.sha1(fh.read()).hexdigest()[:12]
+
+
+_TMR_SHARED = SharedTTLCache(
+    "tablero-tmr",
+    ttl_seconds=_TMR_CACHE_TTL_SECONDS,
+    namespace=f"{settings.resolved_database_url}|{_file_version(tmr.__file__)}",
+)
+
+
+def _tmr_routes_and_pdvs(db: Session, scope: list[int], year: int, month: int, date_from, date_to) -> dict:
+    # El lock del caché es uno solo (no por vendedor): si hay otro cálculo en
+    # curso se espera como mucho 10 s (2-3 cálculos) y después se calcula igual,
+    # así una tanda de vendedores entrando juntos no hace cola larga.
+    return _TMR_SHARED.get_or_build(
+        ("routes+pdvs", tuple(scope), year, month, date_from, date_to),
+        lambda: tmr.build_routes_and_pdvs(db, scope, year, month, date_from, date_to),
+        lock_timeout=10.0,
+    )
 
 
 def _get_cached_kpi_row(user_id: int, year: int, month: int) -> dict | None:
@@ -381,13 +414,8 @@ def get_tmr_routes(
     Sin `user_id` computa todo el scope visible — caro; la página siempre pasa
     el vendedor seleccionado."""
     scope = _tmr_scope(db, current_user, user_id)
-    return _tmr_cached(
-        ("routes", tuple(scope), year, month, with_products, date_from, date_to),
-        lambda: tmr.build_routes(
-            db, scope, year, month,
-            with_products=with_products, date_from=date_from, date_to=date_to,
-        ),
-    )
+    routes = _tmr_routes_and_pdvs(db, scope, year, month, date_from, date_to)["routes"]
+    return routes if with_products else tmr.routes_without_products(routes)
 
 
 @router.get("/tmr/pdvs")
@@ -402,10 +430,7 @@ def get_tmr_pdvs(
 ):
     """PDVs del vendedor con la matriz producto x PDV y sus quick wins."""
     scope = _tmr_scope(db, current_user, user_id)
-    return _tmr_cached(
-        ("pdvs", tuple(scope), year, month, date_from, date_to),
-        lambda: tmr.build_pdvs(db, scope, year, month, date_from, date_to),
-    )
+    return _tmr_routes_and_pdvs(db, scope, year, month, date_from, date_to)["pdvs"]
 
 
 @router.get("/tmr/catalog")

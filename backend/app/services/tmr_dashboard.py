@@ -820,14 +820,16 @@ def build_routes(
     with_products: bool = True,
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
+    ctx: Optional[TmrContext] = None,
 ) -> dict[str, Any]:
     """Rutas foco con cobertura, precios y distribución de niveles.
 
     `with_products=False` omite `prod_cob`/`precios_ruta` (las matrices por
     producto, que son el grueso del payload) para quien solo quiere los
-    agregados de la ruta."""
-    periodo = resolve_periodo(year, month, date_from, date_to)
-    ctx = load_context(db, user_ids, year, month, with_coverage=True, periodo=periodo)
+    agregados de la ruta. `ctx`: contexto ya cargado (`build_routes_and_pdvs`)."""
+    if ctx is None:
+        periodo = resolve_periodo(year, month, date_from, date_to)
+        ctx = load_context(db, user_ids, year, month, with_coverage=True, periodo=periodo)
     all_prod_names = sorted({name for (_u, _p, name) in ctx.latest})
 
     rutas = []
@@ -911,6 +913,35 @@ def build_routes(
     return {"rutas": rutas}
 
 
+ROUTE_PRODUCT_KEYS = ("prod_cob", "precios_ruta")
+
+
+def routes_without_products(routes: dict[str, Any]) -> dict[str, Any]:
+    """El response de `build_routes(with_products=False)` a partir del completo:
+    la única diferencia son las dos matrices por producto de cada ruta."""
+    return {"rutas": [{k: v for k, v in r.items() if k not in ROUTE_PRODUCT_KEYS} for r in routes["rutas"]]}
+
+
+def build_routes_and_pdvs(
+    db: Session,
+    user_ids: list[int],
+    year: int,
+    month: int,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
+) -> dict[str, Any]:
+    """`routes` (con productos) y `pdvs` del mismo scope con UNA sola carga de
+    contexto. Las pantallas piden los dos recursos a la vez (Tablero TMR, Mi
+    gestión) y cada uno cargaba por su cuenta el mismo contexto con el escaneo
+    de cobertura — el doble de trabajo contra la base, y en paralelo."""
+    periodo = resolve_periodo(year, month, date_from, date_to)
+    ctx = load_context(db, user_ids, year, month, with_coverage=True, periodo=periodo)
+    return {
+        "routes": build_routes(db, user_ids, year, month, ctx=ctx),
+        "pdvs": build_pdvs(db, user_ids, year, month, ctx=ctx),
+    }
+
+
 # ---------------------------------------------------------------------------
 # GET /kpi/tmr/pdvs
 # ---------------------------------------------------------------------------
@@ -922,10 +953,12 @@ def build_pdvs(
     month: int,
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
+    ctx: Optional[TmrContext] = None,
 ) -> dict[str, Any]:
     """PDVs por vendedor con la matriz producto x PDV, más los quick wins."""
-    periodo = resolve_periodo(year, month, date_from, date_to)
-    ctx = load_context(db, user_ids, year, month, with_coverage=True, periodo=periodo)
+    if ctx is None:
+        periodo = resolve_periodo(year, month, date_from, date_to)
+        ctx = load_context(db, user_ids, year, month, with_coverage=True, periodo=periodo)
     espert_prods = sorted(ctx.catalog_own)
 
     tmr_pdvs: dict[str, list] = {}

@@ -714,3 +714,39 @@ def test_tmr_routes_cache_compartido_entre_admin_y_vendedor(client, db, monkeypa
     assert client.get("/kpi/tmr/routes", params=params,
                       headers={"Authorization": f"Bearer {token}"}).status_code == 200  # el propio vendedor
     assert len(calls) == 1
+
+
+def test_tmr_routes_y_pdvs_comparten_una_carga_de_contexto(client, db, monkeypatch):
+    """Las pantallas piden `routes` y `pdvs` juntos: el contexto (con el escaneo
+    de cobertura) se carga UNA vez para los dos, y lo que devuelve cada recurso
+    es lo mismo que arma su builder por separado."""
+    from app.services import tmr_dashboard
+
+    user, _ = _user_with_role(db, "vendedor")
+    _focus_route(db, user.UserId, _pdv(db).PdvId)
+    db.commit()
+
+    loads = []
+    original = tmr_dashboard.load_context
+
+    def _wrapped(*args, **kwargs):
+        loads.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr("app.routers.kpi.tmr.load_context", _wrapped)
+
+    params = {"year": YEAR, "month": MONTH, "user_id": user.UserId}
+    full = client.get("/kpi/tmr/routes", params=params)
+    pdvs = client.get("/kpi/tmr/pdvs", params=params)
+    lite = client.get("/kpi/tmr/routes", params={**params, "with_products": False})
+    assert full.status_code == pdvs.status_code == lite.status_code == 200
+    assert len(loads) == 1
+
+    import json
+    plain = lambda v: json.loads(json.dumps(v, default=str))
+    uid = [user.UserId]
+    assert full.json() == plain(tmr_dashboard.build_routes(db, uid, YEAR, MONTH))
+    assert lite.json() == plain(tmr_dashboard.build_routes(db, uid, YEAR, MONTH, with_products=False))
+    assert pdvs.json() == plain(tmr_dashboard.build_pdvs(db, uid, YEAR, MONTH))
+    assert all("prod_cob" in r for r in full.json()["rutas"])
+    assert full.json()["rutas"]

@@ -383,3 +383,13 @@ Causa: `_REPORTS_CACHE` es TTLCache 10 min por worker (4 workers) y hay ~5 entra
 - Equivalencia: salida byte-idéntica antes/después en SQLite sintético (6.000 visitas, admin y manager, 22 llamadas). 952 pytest OK. Revisión independiente: nada bloqueante; aplicado guarda de admin + try por reporte + TTL 30 min.
 - Riesgo conocido: en frío (post-deploy) los 7 reportes del admin se arman en serie bajo un lock; el último espera la suma. Lo cubre el precalentado al arrancar.
 - [ ] Medir en prod: costo del precalentado sobre la S0 (8 reportes en serie) y p50/p95 a las 24 h
+
+### 2. Tablero TMR / Mi gestión (`/kpi/tmr/routes` + `/kpi/tmr/pdvs`) — 2026-12-02
+- [x] Los dos recursos se piden juntos y cada uno cargaba el mismo contexto (escaneo de cobertura): ahora `build_routes_and_pdvs` (una carga) en `_TMR_SHARED` (compartido entre workers, TTL 10 min, sin vencidos). `with_products=False` = el completo sin `prod_cob`/`precios_ruta`.
+- Revisión independiente: nada bloqueante. Aceptado: lock único del caché (espera máx. 10 s), y que quien pide un solo recurso arma los dos (sin queries extra).
+- [ ] Medir p50/p95 en prod
+
+### 4. Piso de 0,7 s en `/users`, `/roles`, `/mandatory-activities` — hallazgo 2026-12-02
+- No es el código ni los datos (6 roles, 53 usuarios, 0 actividades activas). Es cola: con >60 pedidos en 10 s el p50 de `/users` pasa de ~0,1 s a 1,9 s.
+- Las ráfagas son del prefetch offline del móvil: `GET /pdvs/{id}` + `/suppliers` + `/product-categories` por PDV (hasta 424 pedidos de `/pdvs/{id}` en 10 s; ~100k/semana).
+- [ ] Endpoint batch para el prefetch offline (1 pedido por ruta en vez de 3 por PDV)
