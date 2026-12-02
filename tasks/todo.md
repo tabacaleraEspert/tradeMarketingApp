@@ -392,4 +392,8 @@ Causa: `_REPORTS_CACHE` es TTLCache 10 min por worker (4 workers) y hay ~5 entra
 ### 4. Piso de 0,7 s en `/users`, `/roles`, `/mandatory-activities` — hallazgo 2026-12-02
 - No es el código ni los datos (6 roles, 53 usuarios, 0 actividades activas). Es cola: con >60 pedidos en 10 s el p50 de `/users` pasa de ~0,1 s a 1,9 s.
 - Las ráfagas son del prefetch offline del móvil: `GET /pdvs/{id}` + `/suppliers` + `/product-categories` por PDV (hasta 424 pedidos de `/pdvs/{id}` en 10 s; ~100k/semana).
-- [ ] Endpoint batch para el prefetch offline (1 pedido por ruta en vez de 3 por PDV)
+- [x] `GET /pdvs/offline-bundle?ids=` (ficha + proveedores + categorías, ~15 consultas) y `precachePdvs` en Home (tandas de 100; si el backend no lo tiene, vuelve al modo por PDV). Mismas keys de cache que antes.
+- Verificado contra prod (solo lectura, 2 vendedores reales, rutas de 72 y 61 PDVs): salida idéntica a los 3 endpoints individuales; 17 consultas vs 922.
+- Ojo: la APK (Capacitor) lleva el frontend adentro: los que usan la app instalada siguen con el precacheo viejo hasta el próximo build de APK. La web/PWA lo toma con el deploy.
+- [ ] Build + distribución de APK con el cambio
+- [ ] Medir ráfagas de `/pdvs/{id}` a los 7 días

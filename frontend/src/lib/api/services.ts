@@ -477,6 +477,12 @@ const PDV_PAGE_SIZE = 500;
 // recalcula visibilidad jerárquica).
 const PDV_PAGE_CONCURRENCY = 3;
 
+export interface PdvOfflineBundle {
+  pdvs: Record<string, Pdv>;
+  suppliers: Record<string, PdvSupplier[]>;
+  categories: Record<string, PdvProductCategory[]>;
+}
+
 export const pdvsApi = {
   /** Fetches all PDVs matching filters, auto-paginating in chunks of 500. */
   list: async (params?: {
@@ -513,6 +519,11 @@ export const pdvsApi = {
     distributor_id?: number;
   }) => api.get<PaginatedResponse<Pdv>>("/pdvs", params),
   get: (id: number) => api.get<Pdv>(`/pdvs/${id}`),
+  /** Ficha + proveedores + categorías de varios PDVs en un pedido (precacheo
+   *  offline). Cada entrada es lo mismo que devuelve su endpoint individual.
+   *  Máximo 200 ids. */
+  offlineBundle: (ids: number[]) =>
+    api.get<PdvOfflineBundle>("/pdvs/offline-bundle", { ids: ids.join(",") }),
   create: (data: PdvCreateData) => api.post<Pdv>("/pdvs", data),
   update: (id: number, data: Partial<PdvCreateData> & { Contacts?: { ContactName: string; ContactPhone?: string; ContactRole?: string; DecisionPower?: string; Birthday?: string }[] }) =>
     api.patch<Pdv>(`/pdvs/${id}`, data),

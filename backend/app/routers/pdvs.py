@@ -31,6 +31,10 @@ from ..utils.pagination import PageParams, paginate, make_page
 from ..utils.geo_zones import zone_id_from_coords
 from ..models.chain import Chain as ChainModel
 from ..services import chains as chain_svc
+from ..schemas.pdv_supplier import PdvSupplier as PdvSupplierSchema
+from ..schemas.pdv_product_category import PdvProductCategory as PdvProductCategorySchema
+from ..services.coverage_semantics import get_coverage_cutoff, row_is_known
+from ..services.suppliers import serialize_pdv_suppliers
 
 router = APIRouter(prefix="/pdvs", tags=["PDVs"])
 
@@ -517,6 +521,88 @@ def admin_pdv_ids(
     query = _admin_pdv_query(db, current_user, f, (q or "").strip() or None)
     ids = [r[0] for r in query.with_entities(PDVModel.PdvId).order_by(PDVModel.PdvId).limit(ADMIN_IDS_MAX + 1).all()]
     return {"ids": ids[:ADMIN_IDS_MAX], "truncated": len(ids) > ADMIN_IDS_MAX}
+
+
+class PdvOfflineBundle(BaseModel):
+    pdvs: dict[int, Pdv]
+    suppliers: dict[int, list[PdvSupplierSchema]]
+    categories: dict[int, list[PdvProductCategorySchema]]
+
+
+_OFFLINE_BUNDLE_MAX_IDS = 200
+_SUPPLIER_ADMIN_ROLES = {"admin", "territory_manager", "regional_manager"}
+
+
+@router.get("/offline-bundle", response_model=PdvOfflineBundle)
+def pdv_offline_bundle(
+    ids: str = Query(..., description="PdvIds separados por coma"),
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Lo que la app guarda por PDV para trabajar sin señal, de varios PDVs en un
+    solo pedido: la ficha (`GET /pdvs/{id}`), sus proveedores
+    (`GET /pdvs/{id}/suppliers`) y sus categorías
+    (`GET /pdvs/{id}/product-categories`).
+
+    El precacheo de la ruta del día pedía esos tres recursos POR PDV (una ruta
+    de 40 PDVs = 120 pedidos en paralelo, cada uno con su chequeo de permisos):
+    esas ráfagas frenaban a todos los usuarios. Acá son ~10 consultas en total.
+
+    Cada entrada tiene exactamente lo que devuelve el endpoint individual, con
+    sus mismas reglas de acceso: un PDV inexistente o fuera de la jerarquía no
+    aparece en `pdvs` (individualmente daría 404/403)."""
+    try:
+        pdv_ids = list(dict.fromkeys(int(x) for x in ids.split(",") if x.strip()))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="ids debe ser una lista de enteros separados por coma")
+    if len(pdv_ids) > _OFFLINE_BUNDLE_MAX_IDS:
+        raise HTTPException(status_code=422, detail=f"Máximo {_OFFLINE_BUNDLE_MAX_IDS} PDVs por pedido")
+    if not pdv_ids:
+        return {"pdvs": {}, "suppliers": {}, "categories": {}}
+
+    rows = db.query(PDVModel).filter(PDVModel.PdvId.in_(pdv_ids)).all()
+    zone_of_pdv = {p.PdvId: p.ZoneId for p in rows}
+
+    # Ficha: misma visibilidad que GET /pdvs/{id}.
+    visible = _visible_pdv_ids(db, current_user)
+    allowed = [p for p in rows if visible is None or p.PdvId in visible]
+    pdvs = {}
+    for item in _pdvs_to_response_batch(allowed, db):
+        # GET /pdvs/{id} no informa SupplierTypes (solo el listado): la ficha
+        # guardada offline tiene que ser la misma que devuelve ese endpoint.
+        item["SupplierTypes"] = None
+        pdvs[item["PdvId"]] = item
+
+    # Proveedores: misma regla que GET /pdvs/{id}/suppliers (no-admin con zona:
+    # filas de su zona o de la zona del PDV).
+    sup_rows = (
+        db.query(PdvSupplierModel)
+        .filter(PdvSupplierModel.PdvId.in_(pdv_ids), PdvSupplierModel.IsActive == True)  # noqa: E712
+        .order_by(PdvSupplierModel.Name)
+        .all()
+    )
+    if get_user_role(db, current_user.UserId) not in _SUPPLIER_ADMIN_ROLES and current_user.ZoneId is not None:
+        sup_rows = [
+            r for r in sup_rows
+            if r.ZoneId is not None and r.ZoneId in (current_user.ZoneId, zone_of_pdv.get(r.PdvId))
+        ]
+    suppliers: dict[int, list] = {pid: [] for pid in pdv_ids}
+    for item in serialize_pdv_suppliers(db, sup_rows):
+        suppliers[item["PdvId"]].append(item)
+
+    # Categorías: misma semántica de 3 estados que GET /pdvs/{id}/product-categories.
+    cutoff = get_coverage_cutoff(db)
+    categories: dict[int, list] = {pid: [] for pid in pdv_ids}
+    for r in (
+        db.query(PdvProductCategoryModel)
+        .filter(PdvProductCategoryModel.PdvId.in_(pdv_ids))
+        .order_by(PdvProductCategoryModel.Category)
+        .all()
+    ):
+        if row_is_known(r.Status == "trabaja", r.UpdatedAt, cutoff):
+            categories[r.PdvId].append(r)
+
+    return {"pdvs": pdvs, "suppliers": suppliers, "categories": categories}
 
 
 @router.get("/{pdv_id}", response_model=Pdv)

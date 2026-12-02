@@ -23,6 +23,7 @@ import { fetchWithCache, writeCache } from "@/lib/offline";
 import { ZONE_SUPPLIERS_CACHE_KEY } from "@/lib/suppliers";
 import { CHAINS_CACHE_KEY } from "@/lib/chains";
 import { loadPopMaterials } from "@/lib/popMaterials";
+import { precachePdvs } from "@/lib/pdvOfflineBundle";
 import type { DashboardHomeData } from "@/lib/api/services";
 
 /** Timezone-safe Date → YYYY-MM-DD */
@@ -172,17 +173,14 @@ export function Home() {
       };
 
       // Per-PDV data for today's route
-      for (const rdp of routeDayPdvs) {
-        track(fetchWithCache(`pdv_${rdp.PdvId}`, () => pdvsApi.get(rdp.PdvId)).catch(() => {}));
-        track(fetchWithCache(`pdv_suppliers_${rdp.PdvId}`, () => pdvSuppliersApi.list(rdp.PdvId)).catch(() => {}));
-        track(fetchWithCache(`pdv_categories_${rdp.PdvId}`, () => pdvProductCategoriesApi.list(rdp.PdvId)).catch(() => {}));
-        // Cache zone suppliers once using first real PDV (all PDVs in zone return same suppliers)
-        if (rdp === routeDayPdvs[0]) {
-          track(fetchWithCache(`zone_suppliers_pdv_${rdp.PdvId}`, () => pdvSuppliersApi.searchZone(rdp.PdvId))
-            .then((data: any) => writeCache("zone_suppliers_all", data))
-            .catch(() => {}));
-        }
-      }
+      // Ficha + proveedores + categorías de todos los PDVs en un solo pedido
+      // (antes: 3 pedidos por PDV en paralelo).
+      track(precachePdvs(routeDayPdvs.map((rdp) => rdp.PdvId)));
+      // Cache zone suppliers once using first real PDV (all PDVs in zone return same suppliers)
+      const firstPdvId = routeDayPdvs[0].PdvId;
+      track(fetchWithCache(`zone_suppliers_pdv_${firstPdvId}`, () => pdvSuppliersApi.searchZone(firstPdvId))
+        .then((data: any) => writeCache("zone_suppliers_all", data))
+        .catch(() => {}));
       // Reference data
       const zoneId = currentUser.zoneId;
       track(fetchWithCache(`pdvs_${zoneId ?? "all"}_all`, () => pdvsApi.list(zoneId ? { zone_id: zoneId } : {})).catch(() => {}));
