@@ -82,6 +82,20 @@ export default defineConfig({
             },
           },
           {
+            // Formularios (preguntas, opciones, forms de mis rutas): NetworkFirst SIN timeout.
+            // Con timeout de 5 s, en 4G + DB lenta el SW servía la versión vieja del form y
+            // los cambios de preguntas (ej. showIf quitado) no llegaban al celu (La Plata 03/12).
+            // Offline la red falla enseguida y cae igual al cache.
+            urlPattern: /^https:\/\/espert-trade-api\.azurewebsites\.net\/(forms(\/|\?|$)|routes\/my-forms)/i,
+            handler: 'NetworkFirst',
+            method: 'GET',
+            options: {
+              cacheName: 'api-forms',
+              expiration: { maxEntries: 150, maxAgeSeconds: 7 * 24 * 60 * 60 },
+              cacheableResponse: { statuses: [0, 200] },
+            },
+          },
+          {
             // Cache API GET calls — NetworkFirst so offline serves cached data
             // Excludes /auth/ endpoints (tokens must not be cached in SW)
             urlPattern: /^https:\/\/espert-trade-api\.azurewebsites\.net\/(?!auth\/).*/i,
