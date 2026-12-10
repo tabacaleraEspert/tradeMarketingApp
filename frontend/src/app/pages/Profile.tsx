@@ -23,9 +23,8 @@ import { ThemeToggle } from "../components/ThemeToggle";
 import { getCurrentUser, logout } from "../lib/auth";
 import { useUserMonthlyStats, usersApi, ApiError } from "@/lib/api";
 import { toast } from "sonner";
-import {
-  downloadOfflineData, offlineDownloadOf, offlineDownloadRunning, todayYMD, type OfflineDownloadStatus,
-} from "@/lib/offlineDownload";
+import { todayYMD, type OfflineDownloadStatus } from "@/lib/offlineDownload";
+import { useOfflineDownload } from "../lib/useOfflineDownload";
 
 function offlineStatusText(s: OfflineDownloadStatus | null): string {
   if (!s) return "Todavía no descargaste los datos";
@@ -43,47 +42,9 @@ export function Profile() {
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
 
-  const [offlineStatus, setOfflineStatus] = useState<OfflineDownloadStatus | null>(() => offlineDownloadOf(Number(getCurrentUser().id)));
-  const [offlineProgress, setOfflineProgress] = useState<{ done: number; total: number } | null>(
-    // Si se salió de esta pantalla con la descarga corriendo, sigue corriendo.
-    () => (offlineDownloadRunning() ? { done: 0, total: 0 } : null),
-  );
-  useEffect(() => {
-    if (!offlineDownloadRunning()) return;
-    let alive = true;
-    const user = getCurrentUser();
-    downloadOfflineData({ userId: Number(user.id), zoneId: user.zoneId }).then((status) => {
-      if (!alive) return;
-      setOfflineStatus(status);
-      setOfflineProgress(null);
-    });
-    return () => { alive = false; };
-  }, []);
-
-  const handleOfflineDownload = async () => {
-    if (!navigator.onLine) {
-      toast.error("Sin conexión: no se puede descargar ahora");
-      return;
-    }
-    const user = getCurrentUser();
-    if (!Number(user.id)) {
-      toast.error("Iniciá sesión de nuevo para descargar");
-      return;
-    }
-    setOfflineProgress({ done: 0, total: 0 });
-    try {
-      const status = await downloadOfflineData({
-        userId: Number(user.id),
-        zoneId: user.zoneId,
-        onProgress: (done, total) => setOfflineProgress({ done, total }),
-      });
-      setOfflineStatus(status);
-      if (status.complete) toast.success("Datos offline listos");
-      else toast.error("La descarga quedó incompleta. Probá de nuevo con mejor señal.");
-    } finally {
-      setOfflineProgress(null);
-    }
-  };
+  const {
+    status: offlineStatus, progress: offlineProgress, download: handleOfflineDownload, readyToday: offlineReadyToday,
+  } = useOfflineDownload();
 
   const handleLogout = () => {
     logout();
@@ -323,7 +284,7 @@ export function Profile() {
             </div>
             <Button
               className="w-full"
-              variant={offlineStatus?.complete && offlineStatus.date === todayYMD() ? "outline" : "default"}
+              variant={offlineReadyToday ? "outline" : "default"}
               disabled={offlineProgress !== null}
               onClick={handleOfflineDownload}
             >

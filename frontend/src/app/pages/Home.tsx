@@ -6,7 +6,7 @@ import { DateSelector } from "../components/DateSelector";
 import {
   MapPin, Plus, Search, Clock, CheckCircle2, AlertCircle,
   TrendingUp, Calendar, Route, ChevronRight, Target, Star, Zap,
-  ArrowRight, Store, Navigation, Locate, Loader2, X,
+  ArrowRight, Store, Navigation, Locate, Loader2, X, Download,
 } from "lucide-react";
 import { getCurrentUser } from "../lib/auth";
 import { useSelectedDate } from "../lib/SelectedDateContext";
@@ -18,7 +18,7 @@ import {
 import { fetchRouteDayPdvsForDate } from "@/lib/api/hooks";
 import { useQuery } from "@/lib/api/useQuery";
 import { fetchWithCache } from "@/lib/offline";
-import { offlineReadyToday } from "@/lib/offlineDownload";
+import { useOfflineDownload } from "../lib/useOfflineDownload";
 import type { DashboardHomeData } from "@/lib/api/services";
 
 /** Timezone-safe Date → YYYY-MM-DD */
@@ -143,10 +143,12 @@ export function Home() {
     return () => document.removeEventListener("visibilitychange", onVisible);
   }, [refetchHome]);
 
-  // Los datos para trabajar sin señal se descargan a mano desde el Perfil
-  // ("Descargar para modo offline"); acá solo se muestra si ya están.
+  // Los datos para trabajar sin señal se descargan a mano (no solos: gastaba
+  // datos y frenaba la app). Si faltan los de hoy, el aviso de abajo los baja
+  // con un toque; también se puede desde el Perfil.
   // La descarga es de la ruta de HOY: mirando otro día no se da por lista.
-  const offlineReady = isToday && offlineReadyToday(Number(currentUser.id));
+  const { progress: offlineProgress, download: downloadOffline, readyToday } = useOfflineDownload();
+  const offlineReady = isToday && readyToday;
 
   const allPointsOfSale = useMemo(() => routeDayPdvs.map(routeDayPdvToPointOfSaleUI), [routeDayPdvs]);
   const alerts = useMemo(() => [...incidents.map(incidentToAlertUI), ...notifications.map(notificationToAlertUI)], [incidents, notifications]);
@@ -215,19 +217,11 @@ export function Home() {
             <h1 className="text-lg font-bold mt-0.5">{greeting()}, {currentUser.name.split(" ")[0]}</h1>
             {/* Badge offline-ready: feedback persistente al usuario sobre si los
                 datos están cacheados para operar sin conexión. */}
-            {offlineReady ? (
+            {offlineReady && (
               <span className="inline-flex items-center gap-1 mt-1 text-[10px] text-green-300/90">
                 <span className="w-1.5 h-1.5 rounded-full bg-green-400" />
                 Offline listo
               </span>
-            ) : (
-              <button
-                onClick={() => navigate("/profile")}
-                className="inline-flex items-center gap-1 mt-1 text-[10px] text-[#979B9B] underline underline-offset-2"
-              >
-                <span className="w-1.5 h-1.5 rounded-full bg-white/30" />
-                Sin datos offline · Descargar
-              </button>
             )}
           </div>
           <div className="flex items-center gap-1.5">
@@ -249,6 +243,31 @@ export function Home() {
             </div>
           </div>
         </div>
+
+        {/* Sin datos offline de hoy: aviso a la vista que descarga con un toque. */}
+        {isToday && !offlineReady && (
+          <button
+            onClick={downloadOffline}
+            disabled={offlineProgress !== null}
+            className="w-full mb-4 flex items-center gap-3 rounded-xl bg-amber-400/15 border border-amber-400/40 px-3 py-2.5 text-left active:scale-[0.99] transition-transform disabled:opacity-80"
+          >
+            {offlineProgress !== null
+              ? <Loader2 size={18} className="text-amber-300 shrink-0 animate-spin" />
+              : <Download size={18} className="text-amber-300 shrink-0" />}
+            <span className="flex-1 min-w-0">
+              <span className="block text-sm font-semibold text-amber-200">
+                {offlineProgress !== null
+                  ? (offlineProgress.total > 0 ? `Descargando… ${offlineProgress.done}/${offlineProgress.total}` : "Descargando…")
+                  : "Sin datos offline"}
+              </span>
+              <span className="block text-[11px] text-amber-100/80">
+                {offlineProgress !== null
+                  ? "No cierres la app hasta que termine"
+                  : "Para descargar tocá acá. Hacelo con señal, antes de salir."}
+              </span>
+            </span>
+          </button>
+        )}
 
         {/* Progress ring + stats */}
         {!loadingPdvs && todayVisits > 0 && (
